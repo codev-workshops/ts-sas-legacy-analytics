@@ -26,6 +26,7 @@ Legend:
 | Credentials (`getpassword`, `&ora_pwd`) | Environment variables injected from a secret scope (`ORA_UID`/`ORA_PWD`, `TERA_UID`/`TERA_PWD`) | |
 | `options mprint mlogic symbolgen`, `%dump_mvars`, `%symget`, `optsave`/`optload`/`optval`, `handle`, `bench` | Python `logging`; Spark conf is set once in `config/spark.py` | Debug aids for the macro processor |
 | `logparse`, `log2pdf` | Structured logging, plus the workflow run's task status and logs | Parsing SAS logs to find errors is unnecessary when errors raise |
+| ODS (`ods listing/html/pdf/rtf/excel`, `ods output`, `ods trace`, `proc printto`); used by RunAll, log2pdf, pagexofy, txt2pdf/txt2rtf and the PROC PRINT/REPORT outputs | Report results become DataFrames written as Delta tables. Rendered outputs (Phase 4): pandas → openpyxl for XLSX, ReportLab-style PDF rendering, Databricks SQL dashboards for interactive views. `ods output` → the DataFrame itself. `proc printto` and the log destinations → Python `logging` | ODS is SAS's output-delivery layer; Spark has no output system to map it to, and the data and its rendering are separated instead |
 | Statistical file exports (`export_spss`, `export_stata`) | `pyreadstat.write_sav` / `write_dta` on the driver (from `toPandas()`) when a consumer needs them; not part of the nightly jobs | None of the estate's programs call them |
 | `export_saphari`, `export_rldx` | Out of scope: target-system specific (Saphari / RLDX loaders over SQL Server) | Not called by the estate; would be a new integration |
 | `export_xlsx` / `export_csv` / `export_dlm` / `export_tab` / `export_dbms` / `export` | Phase 4: `df.write.csv`, pandas → openpyxl for XLSX | Called by `monthly_regulatory_reporting.sas` and `customer_profitability.sas` |
@@ -43,8 +44,9 @@ Legend:
 | squote | Ported | `macros.squote` |
 | varlist, varlist2, varexist | Ported | `macros.varlist`, `macros.varexist` (`varlist2`'s filters are list comprehensions over `df.schema`) |
 | get_dups | Ported | `macros.get_dups(proc="MEANS" or "SQL")` |
-| IsNum, IsNumD | Ported | `macros.is_num(col)` returns a struct of the IsNum flags. `IsNumM` (macro-variable values) is plain Python: `float()` |
-| hash_define, hash_lookup | Ported | `macros.hash_lookup`: a broadcast join where the first row wins, like a hash object without MULTIDATA |
+| IsNum, IsNumD | Ported | `macros.is_num(col)` returns a struct of the IsNum flags (reads 32 characters, as `best32.` does) |
+| IsNumM | Replaced | Macro-variable values are Python strings: `parmv(val="POSITIVE")`, or `float()` in a try block |
+| hash_define, hash_lookup | Ported | `macros.hash_lookup`: a broadcast join with a null-safe key match. The first row wins (`replace=True` for REPLACE=R, `multidata=True` for MULTIDATA=Y). ORDERED= and HASHNAME= have no meaning for a join |
 | hash_split_dataset | Replaced | `df.write.partitionBy(...)`, or a filter per value |
 | create_format, fmtexist, fmtlist | Replaced (Phase 1) | `utils.formats.FormatCatalog.from_table(df)`, `catalog.formats`, the lookup tables |
 | compare | Replaced | `DataFrame.exceptAll` plus the tolerance diff in the Phase 3 test harness |
@@ -71,5 +73,8 @@ Legend:
 
 - **Reference data.** The macros themselves do not run on OpenSAS: every macro calls `%parmv`, whose `%if (&_val = 0 1)` OpenSAS rejects. So `docker/sas/export_macro_probe.sas` runs the SAS step each macro wraps on fixed sample data, and the tests compare against those outputs (`golden/macros__*.csv`). `parmv`, `seplist` and `squote` have no data-step equivalent. Their tests are derived from the macro source: same accepted values, same error text.
 - **OpenSAS divergence.** `PROC DATASETS ... SAVE` deletes nothing in OpenSAS (it does not error). SAS 9.4 deletes every other member, which is what `%kill(save=)` relies on. The port follows SAS 9.4, and `tests/test_macros.py::test_kill_work` asserts it.
-- **`transpose`.** All-numeric VAR lists come out as double. A mix of character and numeric becomes string, as PROC TRANSPOSE converts to character. `COLn` follows input order within each BY group, as PROC TRANSPOSE does. The input must therefore be in the order SAS would have read it, which the jobs make explicit with an `orderBy` before the call.
+- **`transpose`.** All-numeric VAR lists come out as double. A mix of character and numeric VAR becomes string, with numerics written `BEST.` and trimmed (SAS right-aligns them in BEST12.; OpenSAS rejects mixed VAR lists, so this is from the SAS 9.4 documentation). ID names follow VALIDVARNAME=V7: a numeric ID is `BEST.` (`1`, not `1.0`), invalid characters become `_`, and a name that starts with a digit gets a leading `_` when there is no PREFIX=. A repeated ID within a BY group raises `ParmError`, as PROC TRANSPOSE errors.
+- **OpenSAS divergence: missing ID.** SAS 9.4 leaves rows with a missing ID out (with a WARNING). OpenSAS creates a column named `_` instead. The port follows SAS 9.4.
+- **`get_dups`.** Missing keys group together (PROC MEANS MISSING and SQL GROUP BY both do this). `proc="SQL"` returns `count` first and then every column; `proc="MEANS"` returns the keys, `count`, and the sum of each numeric non-key column.
+- **`hash_lookup` and blanks.** A SAS character missing is a blank, so in SAS `''` and missing are the same key. In Spark they differ, so a job that relies on blank keys matching null keys must normalise them first (`nullif(trim(k), '')`). `COLn` follows input order within each BY group, as PROC TRANSPOSE does. The input must therefore be in the order SAS would have read it, which the jobs make explicit with an `orderBy` before the call.
 - **`hash_lookup`.** "First row wins" uses the lookup DataFrame's current order. Jobs that depend on it sort the lookup first.

@@ -182,17 +182,30 @@ def kill(spark: SparkSession, settings, lib: str = "WORK", save: Iterable[str] |
 
 
 # ---- %transpose (PROC TRANSPOSE) ---------------------------------------------
+def _sas_name(name: Column, prefixed: bool) -> Column:
+    # PROC TRANSPOSE ID names under VALIDVARNAME=V7: invalid characters become
+    # "_", and a name starting with a digit gets a leading "_" (no PREFIX=)
+    n = F.regexp_replace(name, r"[^A-Za-z0-9_]", "_")
+    return n if prefixed else F.when(n.rlike("^[0-9]"), F.concat(F.lit("_"), n)).otherwise(n)
+
+
 def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequence[str] | str | None = None,
               id: str | None = None, prefix: str | None = None, name: str | None = "_NAME_",
               col: str | None = None, sort: bool = True, copy: Sequence[str] | None = None) -> DataFrame:
     """PROC TRANSPOSE: one output row per BY group x VAR variable.
 
     - var default: every numeric column not in BY/ID (as PROC TRANSPOSE).
-    - columns are COL1..COLn in input order within the BY group, or the ID
-      values (with PREFIX=). PREFIX alone gives PREFIX1..n.
+    - columns are COL1..COLn (or PREFIX1..n) in input order within the BY group,
+      or the ID values: numeric IDs formatted BEST. (1, not 1.0), PREFIX=
+      prepended, invalid characters replaced by "_". Rows with a missing ID are
+      left out (SAS 9.4 warns); a repeated ID within a BY group raises ParmError,
+      as PROC TRANSPOSE errors.
+    - a VAR list that mixes character and numeric gives character columns,
+      with numerics written BEST. (SAS converts them the same way).
     - name=None drops _NAME_; col renames COL1 when there is a single column.
-    - BY groups are sorted (SORT=Y) and VAR rows keep the VAR= order.
     """
+    from migration.utils.formats import best
+
     by = by.split() if isinstance(by, str) else list(by or [])
     if isinstance(var, str):
         var = var.split()
@@ -203,31 +216,44 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
     if not var:
         raise ParmError("No numeric variables to transpose")
     types = {f.name.upper(): f.dataType for f in df.schema}
-    vtypes = {types[v.upper()] for v in var}
-    vtype = T.StringType() if any(isinstance(t, T.StringType) for t in vtypes) else T.DoubleType()
+    char_out = any(isinstance(types[v.upper()], T.StringType) for v in var)
+
+    def value(v: str) -> Column:
+        c = F.col(v)
+        if not char_out:
+            return c.cast("double")
+        if isinstance(types[v.upper()], T.StringType):
+            return c
+        return F.when(c.isNull(), F.lit(None).cast("string")).otherwise(best(c))
 
     seq = "__seq"
     d = df.withColumn("__ord", F.monotonically_increasing_id())
-    w = Window.partitionBy(*by).orderBy("__ord") if by else Window.orderBy("__ord")
-    d = d.withColumn(seq, F.row_number().over(w))
     if id:
-        key = F.concat(F.lit(prefix or ""), F.col(id).cast("string"))
+        idc = F.col(id)
+        if isinstance(types[id.upper()], T.StringType):
+            d = d.where(idc.isNotNull() & (F.trim(idc) != ""))
+            raw = F.trim(idc)
+        else:
+            d = d.where(idc.isNotNull())
+            raw = best(idc)
+        d = d.withColumn("__key", _sas_name(F.concat(F.lit(prefix or ""), raw), bool(prefix)))
+        dup = d.groupBy(*by, "__key").count().where("count > 1").limit(1).collect()
+        if dup:
+            raise ParmError(f'The ID value "{dup[0]["__key"]}" occurs twice in the same BY group')
+        keys = [r[0] for r in d.groupBy("__key").agg(F.min("__ord").alias("o")).orderBy("o").collect()]
     else:
-        key = F.concat(F.lit(prefix or "COL"), F.col(seq).cast("string"))
-    d = d.withColumn("__key", key)
+        w = Window.partitionBy(*by).orderBy("__ord") if by else Window.orderBy("__ord")
+        d = d.withColumn(seq, F.row_number().over(w))
+        d = d.withColumn("__key", F.concat(F.lit(prefix or "COL"), F.col(seq).cast("string")))
+        keys = [f"{prefix or 'COL'}{i}" for i in range(1, (d.agg(F.max(seq)).first()[0] or 0) + 1)]
 
     stacked = None
     for i, v in enumerate(var):
-        part = d.select(*by, F.lit(i).alias("__vi"), F.lit(v).alias("__name"), "__key", seq,
-                        F.col(v).cast(vtype).alias("__val"))
+        part = d.select(*by, F.lit(i).alias("__vi"), F.lit(v).alias("__name"), "__key",
+                        value(v).alias("__val"))
         stacked = part if stacked is None else stacked.unionByName(part)
-    keys = [r[0] for r in d.groupBy("__key").agg(F.min("__ord").alias("o")).orderBy("o").collect()] if id else [f"{prefix or 'COL'}{i}" for i in
-                                    range(1, (d.agg(F.max(seq)).first()[0] or 0) + 1)]
     out = stacked.groupBy(*by, "__vi", "__name").pivot("__key", keys).agg(F.first("__val"))
-    if sort:
-        out = out.orderBy(*by, "__vi")
-    else:
-        out = out.orderBy("__vi")
+    out = out.orderBy(*by, "__vi") if sort else out.orderBy("__vi")
     out = out.drop("__vi")
     out = out.drop("__name") if name is None else out.withColumnRenamed("__name", name)
     if col and len(keys) == 1:
@@ -282,14 +308,24 @@ def varexist(df: DataFrame, var: str, info: str | None = None):
 
 # ---- %get_dups --------------------------------------------------------------
 def get_dups(df: DataFrame, varlist: Sequence[str] | str, proc: str = "MEANS") -> DataFrame:
-    """%get_dups: PROC=MEANS -> one row per duplicated key with COUNT;
-    PROC=SQL -> every record whose key occurs more than once, plus COUNT."""
+    """%get_dups. Missing key values group together, as with PROC MEANS MISSING / SQL GROUP BY.
+
+    PROC=MEANS: one row per duplicated key: keys, COUNT, then the SUM of every
+    other numeric column (``output out=dups sum=``).
+    PROC=SQL: every record whose key occurs more than once: COUNT, then all columns
+    (``select count(1) as count, * ... group by ... having count > 1``)."""
     keys = varlist.split() if isinstance(varlist, str) else list(varlist)
     proc = parmv("proc", proc, val="MEANS SQL")
-    counts = df.groupBy(*keys).agg(F.count(F.lit(1)).alias("count")).where("count > 1")
-    if proc == "MEANS":
-        return counts.orderBy(*keys)
-    return df.join(counts, on=keys, how="inner").orderBy(*keys)
+    missing = [k for k in keys if k.upper() not in {c.upper() for c in df.columns}]
+    if missing:
+        raise ParmError(f"The variable {missing[0]} is not present in the dataset")
+    if proc == "SQL":
+        w = Window.partitionBy(*keys)
+        return (df.withColumn("count", F.count(F.lit(1)).over(w)).where("count > 1")
+                .select("count", *df.columns).orderBy(*keys, *[c for c in df.columns if c not in keys]))
+    nums = [f.name for f in df.schema if isinstance(f.dataType, T.NumericType) and f.name not in keys]
+    return (df.groupBy(*keys).agg(F.count(F.lit(1)).alias("count"), *[F.sum(c).alias(c) for c in nums])
+            .where("count > 1").orderBy(*keys))
 
 
 # ---- %IsNum -----------------------------------------------------------------
@@ -299,19 +335,21 @@ _SAS_NUMERIC = r"^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$"
 def is_num(char: str | Column) -> Column:
     """%IsNum(char): struct of IsNum, IsNum2, IsInt, IsFloat, IsNotNeg, IsPos (0/1 ints).
 
-    Mirrors input(char, ?? best32.): Spark's cast also accepts 'NaN'/'Infinity',
-    which SAS does not, so the string is checked against SAS numeric syntax first."""
+    Mirrors input(char, ?? best32.): only the first 32 characters are read, and
+    Spark's extra cast inputs ('NaN', 'Infinity') are rejected by checking SAS
+    numeric syntax first. int() is computed with fmod so |x| >= 2**63 works."""
     c = F.col(char) if isinstance(char, str) else char
-    num = F.when(c.rlike(_SAS_NUMERIC), F.trim(c).cast("double"))
+    c32 = F.substring(c, 1, 32)
+    num = F.when(c32.rlike(_SAS_NUMERIC), F.trim(c32).cast("double"))
     special = F.trim(c).rlike(r"^(\.|\.[A-Za-z_])?$") | c.isNull()
     b = lambda e: F.coalesce(e, F.lit(False)).cast("int")  # noqa: E731
     ok = num.isNotNull()
-    trunc = F.when(num >= 0, F.floor(num)).otherwise(F.ceil(num))  # SAS int()
+    frac = num % F.lit(1.0)  # x - int(x); fmod keeps the sign of x
     return F.struct(
         b(ok).alias("IsNum"),
         b(ok | special).alias("IsNum2"),
-        b(ok & (trunc == num)).alias("IsInt"),
-        b(ok & (F.abs(num - trunc) > 0)).alias("IsFloat"),
+        b(ok & (frac == 0)).alias("IsInt"),
+        b(ok & (F.abs(frac) > 0)).alias("IsFloat"),
         b(ok & (num >= 0)).alias("IsNotNeg"),
         b(ok & (num > 0)).alias("IsPos"),
     )
@@ -320,22 +358,35 @@ def is_num(char: str | Column) -> Column:
 # ---- %hash_define + %hash_lookup -------------------------------------------
 def hash_lookup(df: DataFrame, lookup: DataFrame, keys: Sequence[str] | str,
                 vars: Sequence[str] | str | None = None, rename: dict[str, str] | None = None,
-                where: str | Column | None = None, how: str = "left") -> DataFrame:
-    """%hash_define(data=, keys=, vars=) + %hash_lookup -> broadcast join.
+                where: str | Column | None = None, how: str = "left",
+                replace: bool = False, multidata: bool = False) -> DataFrame:
+    """%hash_define(data=, keys=, vars=, where=, rename=, replace=, multidata=) + %hash_lookup
+    as a broadcast join.
 
-    Like a SAS hash object without MULTIDATA, the first row loaded for a key
-    wins. how="left" keeps unmatched rows (find() rc^=0, satellites missing);
-    how="inner" keeps only hits."""
+    - Duplicate lookup keys: the first row loaded wins (SAS default), the last
+      with replace=True (REPLACE=R), every row with multidata=True (MULTIDATA=Y;
+      %hash_lookup(lookup=multi) loops over them, which the join returns as rows).
+    - Keys match null-safely, as hash find() matches missing to missing.
+    - how="left" keeps unmatched rows (find() rc^=0, satellites missing);
+      how="inner" keeps only hits. Satellites overwrite same-named columns, as
+      find() does on a hit."""
     keys = keys.split() if isinstance(keys, str) else list(keys)
     if isinstance(vars, str):
         vars = lookup.columns if vars.upper() == "_ALL_" else vars.split()
     vars = [v for v in (vars or []) if v not in keys]
     lk = lookup.where(where) if where is not None else lookup
-    lk = lk.withColumn("__ord", F.monotonically_increasing_id())
-    lk = (lk.withColumn("__rn", F.row_number().over(Window.partitionBy(*keys).orderBy("__ord")))
-          .where("__rn = 1").select(*keys, *vars))
+    if not multidata:
+        o = F.monotonically_increasing_id()
+        lk = lk.withColumn("__ord", o)
+        order = F.col("__ord").desc() if replace else F.col("__ord")
+        lk = lk.withColumn("__rn", F.row_number().over(Window.partitionBy(*keys).orderBy(order))).where("__rn = 1")
+    lk = lk.select(*keys, *vars)
     for old, new in (rename or {}).items():
         lk = lk.withColumnRenamed(old, new)
         keys = [new if k == old else k for k in keys]
-    drop_existing = [v for v in lk.columns if v not in keys and v in df.columns]
-    return df.drop(*drop_existing).join(F.broadcast(lk), on=keys, how=how)
+    sat = [c for c in lk.columns if c not in keys]
+    hk = [f"__hk{i}" for i in range(len(keys))]
+    lk = lk.select(*[F.col(k).alias(h) for k, h in zip(keys, hk)], *sat)
+    base = df.drop(*[c for c in sat if c in df.columns])
+    cond = [base[k].eqNullSafe(lk[h]) for k, h in zip(keys, hk)]
+    return base.join(F.broadcast(lk), cond, how).drop(*hk)

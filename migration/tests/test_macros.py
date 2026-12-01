@@ -53,6 +53,34 @@ def test_transpose_matches_proc_transpose(golden, long, name, kwargs):
     assert got == want
 
 
+IDS = [("A", 1.0, "Q1", 10.0), ("A", 2.0, "Q 2", 20.0), ("A", 10.0, "Q-x", 30.0), ("B", 1.0, "Q1", 40.0)]
+
+
+@pytest.mark.parametrize("name,kwargs", [
+    ("transpose_numid", dict(by="k", var="n", id="tid", prefix="v")),
+    ("transpose_badid", dict(by="k", var="n", id="tag")),
+])
+def test_transpose_id_names_match_proc_transpose(spark, golden, name, kwargs):
+    df = spark.createDataFrame(IDS, "k string, tid double, tag string, n double")
+    want = [{k: _norm(v) for k, v in r.items()} for r in _golden(golden, name)]
+    got = _rows(M.transpose(df, **kwargs))
+    assert [list(r) for r in got] == [list(r) for r in want]
+    assert got == want
+
+
+def test_transpose_id_errors_and_missing(spark):
+    df = spark.createDataFrame([("A", "Q1", 1.0), ("A", "Q1", 2.0)], "k string, tag string, n double")
+    with pytest.raises(ParmError, match='ID value "Q1" occurs twice'):
+        M.transpose(df, by="k", var="n", id="tag")
+    df = spark.createDataFrame([("A", "Q1", 1.0), ("A", None, 2.0), ("A", " ", 3.0), ("B", "1x", 4.0)],
+                               "k string, tag string, n double")
+    out = M.transpose(df, by="k", var="n", id="tag")
+    assert out.columns == ["k", "_NAME_", "Q1", "_1x"]  # missing IDs left out (SAS 9.4)
+    mixed = spark.createDataFrame([("A", "x", 1.0), ("A", "y", 2.5)], "k string, c string, n double")
+    assert [list(r) for r in M.transpose(mixed, by="k", var="c n").collect()] == \
+        [["A", "c", "x", "y"], ["A", "n", "1", "2.5"]]
+
+
 def test_transpose_options(long):
     out = M.transpose(long.where("id = 'b'"), by="id", var="v1", name=None, col="value")
     assert out.columns == ["id", "value"] and out.first()["value"] == 6.0
@@ -112,10 +140,28 @@ def test_kill_lakehouse_and_readonly(spark, settings):
         M.kill(spark, settings, save="A", delete="B")
 
 
+DUPSRC = [("p", 1.0, 10.0), ("p", 1.0, 20.0), ("q", 2.0, 5.0), (None, None, 40.0), (None, None, 50.0)]
+
+
+def _miss(v):
+    return None if v in (None, "", ".") else _norm(v)
+
+
+@pytest.mark.parametrize("proc,name", [("SQL", "dups_sql"), ("MEANS", "dups_means")])
+def test_get_dups_matches_macro_bodies(spark, golden, proc, name):
+    df = spark.createDataFrame(DUPSRC, "a string, b double, x double")
+    want = [{k: _miss(v) for k, v in r.items()} for r in _golden(golden, name)]
+    got = [{k: _miss(v) for k, v in r.asDict().items()} for r in M.get_dups(df, "a b", proc=proc).collect()]
+    assert [list(r) for r in got[:1]] == [list(r) for r in want[:1]]
+    assert got == want
+
+
 def test_get_dups_matches_sql(golden, long):
     want = [{k: _norm(v) for k, v in r.items()} for r in _golden(golden, "dups")]
-    assert _rows(M.get_dups(long, "id grp")) == want
+    assert _rows(M.get_dups(long, "id grp").select("id", "grp", "count")) == want
     assert M.get_dups(long, "id grp", proc="sql").count() == 2
+    with pytest.raises(ParmError, match="not present"):
+        M.get_dups(long, "nope")
     assert M.get_dups(long, ["id"]).count() == 2  # a and c
 
 
@@ -145,6 +191,13 @@ def test_hash_lookup_is_first_wins_broadcast_join(spark):
     dim = spark.createDataFrame([("a", "L1"), ("a", "L2"), ("b", "L3")], "acct string, Lev_Id string")
     out = {r["acct"]: r["Lev_Id"] for r in M.hash_lookup(facts, dim, keys="acct", vars="Lev_Id").collect()}
     assert out == {"a": "L1", "b": "L3", "z": None}
+    last = {r["acct"]: r["Lev_Id"] for r in M.hash_lookup(facts, dim, "acct", "Lev_Id", replace=True).collect()}
+    assert last == {"a": "L2", "b": "L3", "z": None}
+    multi = M.hash_lookup(facts, dim, "acct", "Lev_Id", multidata=True, how="inner")
+    assert sorted((r["acct"], r["Lev_Id"]) for r in multi.collect()) == [("a", "L1"), ("a", "L2"), ("b", "L3")]
+    nk = M.hash_lookup(spark.createDataFrame([(None, 1)], "acct string, amt int"),
+                       spark.createDataFrame([(None, "LN")], "acct string, Lev_Id string"), "acct", "Lev_Id")
+    assert nk.first()["Lev_Id"] == "LN"  # find() matches missing to missing
     inner = M.hash_lookup(facts, dim, keys="acct", vars="Lev_Id", how="inner")
     assert inner.count() == 2
     plan = inner._jdf.queryExecution().executedPlan().toString()

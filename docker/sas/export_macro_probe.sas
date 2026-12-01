@@ -5,7 +5,7 @@
      %transpose -> PROC TRANSPOSE        macros__transpose_{by,id,all}.csv
      %nobs / %empty -> SQL count(*)      macros__counts.csv
      %kill -> PROC DATASETS delete/save  macros__kill.csv
-     %get_dups (PROC=SQL)                macros__dups.csv
+     %get_dups (PROC=SQL / PROC=MEANS)   macros__dups.csv, macros__dups_{sql,means}.csv
      %varlist / %varexist                macros__columns.csv
      %IsNum (macro body)                 macros__isnum.csv                  */
 %let GOLDEN_ROOT = &DATA_ROOT/golden;
@@ -27,6 +27,16 @@ proc sort data=work.long out=work.long_s; by id; run;
 proc transpose data=work.long_s out=work.t_by; by id; var v1 v2; run;
 proc transpose data=work.long_s(where=(grp ne 'G3')) out=work.t_id prefix=val_; by id; var v1; id grp; run;
 proc transpose data=work.long out=work.t_all; run;
+
+/* numeric ID (BEST. names) and an ID that is not a valid name */
+data work.ids; length k $1 tag $4;
+  k='A'; tid=1;  tag='Q1';  n=10; output;
+  k='A'; tid=2;  tag='Q 2'; n=20; output;
+  k='A'; tid=10; tag='Q-x'; n=30; output;
+  k='B'; tid=1;  tag='Q1';  n=40; output;
+run;
+proc transpose data=work.ids out=work.t_numid prefix=v; by k; var n; id tid; run;
+proc transpose data=work.ids out=work.t_badid; by k; var n; id tag; run;
 
 %macro cnt(label, ds, where=1);
   proc sql noprint; select count(*) into :_n trimmed from &ds where &where; quit;
@@ -51,6 +61,25 @@ proc sql;
     group by id, grp having count(*) > 1;
 quit;
 
+/* the two bodies of %get_dups, on data with missing keys */
+data work.dupsrc; input a $ b x;
+  datalines;
+p 1 10
+p 1 20
+q 2 5
+. . 40
+. . 50
+;
+run;
+proc sql;
+  create table work.dups_sql as
+    select count(1) as count, * from work.dupsrc group by a, b having count > 1 order by a, b, x;
+quit;
+proc means data=work.dupsrc nway noprint missing;
+  class a b;
+  output out=work.dups_means(drop=_type_ rename=(_freq_=count) where=(count > 1)) sum=;
+run;
+
 proc sql;
   create table work.columns as
     select upcase(name) as name length=32, varnum, type, length
@@ -58,8 +87,8 @@ proc sql;
 quit;
 
 data work.isnum;
-  length char $12;
-  input char $char12.;
+  length char $40;
+  input char $char40.;
   __num__ = input(char,?? best32.);
   if (not missing(__num__)) then do;
      IsNum=1; IsNum2=1; IsInt=(int(__num__)=__num__); IsFloat=(abs(__num__-int(__num__)) gt 0);
@@ -82,6 +111,11 @@ abc
 
 0.25
 -0
+1e20
+-1e20
+9.3e18
+12345678901234567890
+12345678901234567890123456789012x
 ;
 run;
 
@@ -89,4 +123,5 @@ run;
   proc export data=work.&ds outfile="&GOLDEN_ROOT/macros__&name..csv" dbms=csv replace; run;
 %mend;
 %out(t_by, transpose_by) %out(t_id, transpose_id) %out(t_all, transpose_all)
-%out(counts, counts) %out(kill, kill) %out(dups, dups) %out(columns, columns) %out(isnum, isnum)
+%out(t_numid, transpose_numid) %out(t_badid, transpose_badid)
+%out(counts, counts) %out(kill, kill) %out(dups, dups) %out(dups_sql, dups_sql) %out(dups_means, dups_means) %out(columns, columns) %out(isnum, isnum)
