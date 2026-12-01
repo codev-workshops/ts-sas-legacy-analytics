@@ -128,6 +128,8 @@ before the programs — the container equivalent of a DBA fixing a landing table
   migration's exception list (the exception rows also carry no `EXCEPTION_CODE`, because
   the step's `drop` applies to both output datasets).
 
+OpenSAS defect probes, used by the migration's golden exceptions: `docker/sas/probe_calculated_aggregate.sas` (GX-001) and `docker/sas/probe_calculated_orderby.sas` (GX-002).
+
 ## Known estate behaviour (not container issues)
 
 * `PROC APPEND … FORCE` into `CURATED.DAILY_TRANSACTIONS` drops the nine enrichment columns
