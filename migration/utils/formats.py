@@ -18,6 +18,7 @@ Standard formats used in estate messages: date9(), dollar(), w_d() (w.d / w.).
 from __future__ import annotations
 
 import csv
+import math
 from decimal import ROUND_HALF_UP, Decimal
 from dataclasses import dataclass
 from pathlib import Path
@@ -158,12 +159,73 @@ def _dollar_udf(x, d):
     return f"-{body}" if q < 0 else body
 
 
-def best(x: Column) -> Column:
-    """BEST. for unmatched numerics: integers without decimals, missing as '.'."""
-    x = x.cast("double")
-    return (F.when(x.isNull(), F.lit("."))
-            .when(x == F.floor(x), F.format_string("%d", x.cast("long")))
-            .otherwise(F.regexp_replace(x.cast("decimal(38,10)").cast("string"), r"\.?0+$", "")))
+def _round_away(v: float) -> float:
+    return math.copysign(math.floor(abs(v) + 0.5), v)
+
+
+def _plain(v: float) -> str:
+    # shortest round-trip digits, never in exponent form, no trailing zeros
+    t = format(Decimal(repr(v)), "f")
+    return t.rstrip("0").rstrip(".") if "." in t else t
+
+
+def _sig_digits(t: str) -> int:
+    digits = t.split("E")[0].replace("-", "").replace(".", "").lstrip("0")
+    return len(digits.rstrip("0")) if "." not in t.split("E")[0] else len(digits)
+
+
+def best_str(x: float | None, w: int = 12) -> str:
+    """put(x, BESTw.) stripped: an integer if it fits, else fixed or E notation,
+    whichever shows more significant digits within w columns (ties: fixed)."""
+    if x is None or math.isnan(x) or math.isinf(x):
+        return "."
+    if x == 0:
+        return "0"
+    w = w or 12
+    sign = 1 if x < 0 else 0
+    ax = abs(x)
+    if x == math.trunc(x) and ax < 10.0 ** (w - sign):
+        return str(int(x))
+    e = math.floor(math.log10(ax))
+
+    fixed = None
+    int_digits = e + 1 if e >= 0 else 1
+    if int_digits + sign <= w:
+        if int_digits + sign + 1 > w:
+            t = str(int(_round_away(x)))
+            fixed = t if len(t) <= w else None
+        else:
+            scale = 10.0 ** (w - sign - int_digits - 1)
+            r = _round_away(x * scale) / scale
+            fixed = _plain(r) if r != 0 else None
+
+    mant = x / 10.0 ** e
+    if abs(mant) >= 10:
+        e += 1
+        mant = x / 10.0 ** e
+    elif abs(mant) < 1:
+        e -= 1
+        mant = x / 10.0 ** e
+    decimals = max(w - (sign + 2 + len(f"E{e}")), 0)
+    scale = 10.0 ** decimals
+    rm = _round_away(mant * scale) / scale
+    if abs(rm) >= 10:
+        rm /= 10
+        e += 1
+    estr = f"{_plain(rm)}E{e}"
+    if fixed is not None and _sig_digits(estr) <= _sig_digits(fixed):
+        return fixed
+    return estr
+
+
+@F.udf(T.StringType())
+def _best_udf(x, w):
+    return best_str(x, w)
+
+
+def best(x: Column, w: int = 12) -> Column:
+    """put(x, BESTw.) without padding; missing as '.'."""
+    return _best_udf(x.cast("double"), F.lit(w))
 
 
 def w_d(x: str | Column, d: int = 0) -> Column:
