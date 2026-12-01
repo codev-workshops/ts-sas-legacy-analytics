@@ -7,7 +7,8 @@
      %kill -> PROC DATASETS delete/save  macros__kill.csv
      %get_dups (PROC=SQL / PROC=MEANS)   macros__dups.csv, macros__dups_{sql,means}.csv
      %varlist / %varexist                macros__columns.csv
-     %IsNum (macro body)                 macros__isnum.csv                  */
+     %IsNum (macro body)                 macros__isnum.csv
+     BEST12./BEST8. (transpose ID names) macros__best.csv                  */
 %let GOLDEN_ROOT = &DATA_ROOT/golden;
 
 data work.long;
@@ -80,6 +81,43 @@ proc means data=work.dupsrc nway noprint missing;
   output out=work.dups_means(drop=_type_ rename=(_freq_=count) where=(count > 1)) sum=;
 run;
 
+/* BESTw.: numeric ID names and numeric->char in a mixed transpose */
+data work.best;
+  length xs $40 b12 $12 b8 $8;
+  input xs $char40.;
+  x = input(xs, best32.);
+  b12 = strip(put(x, best12.));
+  b8 = strip(put(x, best8.));
+  keep xs b12 b8;
+  datalines;
+0
+1
+-1
+29.5
+0.1
+1e-10
+1.5e-10
+1e-11
+2e-11
+1e-7
+1e20
+-1e20
+1234567890123
+123456.789012
+999999999999.9
+3.14159265358979
+-0.000123456
+1e-4
+0.5
+0.333333333333333
+1e300
+7.25e-5
+-12345678901
+12345678901
+2.5
+;
+run;
+
 proc sql;
   create table work.columns as
     select upcase(name) as name length=32, varnum, type, length
@@ -124,4 +162,4 @@ run;
 %mend;
 %out(t_by, transpose_by) %out(t_id, transpose_id) %out(t_all, transpose_all)
 %out(t_numid, transpose_numid) %out(t_badid, transpose_badid)
-%out(counts, counts) %out(kill, kill) %out(dups, dups) %out(dups_sql, dups_sql) %out(dups_means, dups_means) %out(columns, columns) %out(isnum, isnum)
+%out(counts, counts) %out(kill, kill) %out(dups, dups) %out(dups_sql, dups_sql) %out(best, best) %out(dups_means, dups_means) %out(columns, columns) %out(isnum, isnum)

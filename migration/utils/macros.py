@@ -294,8 +294,8 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
         rest = [c for c in out.columns if c not in by and c != "__vi"]
         out = out.join(cp, cond, "full_outer").select(
             *[F.coalesce(F.col(b), F.col(f"__cb{i}")).alias(b) for i, b in enumerate(by)],
-            F.coalesce(F.col("__vi"), F.col("__cvi")).alias("__vi"), *rest,
-            *[F.col(f"__cc{i}").alias(c) for i, c in enumerate(copy)])
+            *[F.col(f"__cc{i}").alias(c) for i, c in enumerate(copy)],
+            F.coalesce(F.col("__vi"), F.col("__cvi")).alias("__vi"), *rest)  # BY, COPY, _NAME_, COLs
     out = out.orderBy(*by, "__vi") if sort else out.orderBy("__vi")
     out = out.drop("__vi")
     out = out.drop("__name") if name is None else out.withColumnRenamed("__name", name)

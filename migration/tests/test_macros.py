@@ -73,9 +73,9 @@ def test_transpose_copy_case_and_dates(spark):
     df = spark.createDataFrame([("g", 1.0, 2.0, "c1"), ("g", 3.0, 4.0, "c2"), ("g", 5.0, 6.0, "c3")],
                                "g string, x double, y double, c string")
     out = M.transpose(df, by="g", var="x y", copy=["c"])
-    assert out.columns == ["g", "_NAME_", "COL1", "COL2", "COL3", "c"]
-    assert [tuple(r) for r in out.collect()] == [("g", "x", 1.0, 3.0, 5.0, "c1"), ("g", "y", 2.0, 4.0, 6.0, "c2"),
-                                                 ("g", None, None, None, None, "c3")]
+    assert out.columns == ["g", "c", "_NAME_", "COL1", "COL2", "COL3"]  # SAS 9.4 Output 73.10 order
+    assert [tuple(r) for r in out.collect()] == [("g", "c1", "x", 1.0, 3.0, 5.0), ("g", "c2", "y", 2.0, 4.0, 6.0),
+                                                 ("g", "c3", None, None, None, None)]
     # SAS 9.4 PROC TRANSPOSE Example 6 shape: one VAR, every observation kept
     ex6 = spark.createDataFrame([(s, t, float(t)) for s in ("S1", "S2") for t in range(7)],
                                 "subj string, t int, v double")
@@ -272,3 +272,18 @@ def test_seplist_and_squote():
     assert M.squote("O'Brien") == "'O''Brien'"
     with pytest.raises(ParmError):
         M.seplist("a", nest="X")
+
+
+def test_best_matches_sas_put(golden):
+    from migration.utils.formats import best_str
+    rows = _golden(golden, "best")
+    assert len(rows) >= 20
+    bad = [(r["xs"], r["b12"], best_str(float(r["xs"]), 12), r["b8"], best_str(float(r["xs"]), 8))
+           for r in rows
+           if (best_str(float(r["xs"]), 12), best_str(float(r["xs"]), 8)) != (r["b12"], r["b8"])]
+    assert not bad, bad
+
+
+def test_transpose_tiny_numeric_ids_are_distinct(spark):
+    df = spark.createDataFrame([("A", 1e-11, 1.0), ("A", 2e-11, 2.0)], "k string, i double, n double")
+    assert M.transpose(df, by="k", var="n", id="i").columns == ["k", "_NAME_", "_1EN11", "_2EN11"]
