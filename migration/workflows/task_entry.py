@@ -29,12 +29,22 @@ def latest_by_step(rows: list[dict]) -> list[dict]:
     return [r for _, r in sorted(last.items()) if r["STATUS"] != "SKIPPED"]
 
 
-def summary(settings, batch_id: str, rows: list[dict], workflow: str, sender) -> int:
+def summary(settings, batch_id: str, rows: list[dict], workflow: str, sender,
+            steps: tuple[int, ...] = ()) -> int:
+    """DL batch summary; exit 1 if any step failed or if a step in `steps` wrote no control row
+    without an earlier failure explaining it (task died: OOM, cluster loss, cancel, or the
+    history append itself failing), so the job run ends Failed and on_failure fires."""
     ran = latest_by_step(rows)
     p, f = sum(r["STATUS"] == "PASS" for r in ran), sum(r["STATUS"] == "FAIL" for r in ran)
-    _alert(settings, settings.email_dl, f"Batch {batch_id}: {p} pass / {f} fail of {len(ran)} steps",
-           "See ARCHIVE.BATCH_HISTORY for details.", "ERROR" if f else "INFO", workflow, sender)
-    return 1 if f else 0
+    seen = {int(r["STEP_NUM"]) for r in rows}
+    lost = [] if f else [n for n in steps if n not in seen]
+    subject = f"Batch {batch_id}: {p} pass / {f} fail of {len(ran)} steps"
+    body = "See ARCHIVE.BATCH_HISTORY for details."
+    if lost:
+        subject += f"; {len(lost)} step(s) did not report"
+        body = f"Steps {', '.join(map(str, lost))} have no control row (task crashed or was cancelled). " + body
+    _alert(settings, settings.email_dl, subject, body, "ERROR" if f or lost else "INFO", workflow, sender)
+    return 1 if f or lost else 0
 
 
 def run_task(wf, key: str, spark, settings, history, batch_id: str, force: bool, sender) -> int:
@@ -75,7 +85,7 @@ def main(argv=None) -> int:
     if a.summary:
         rows = ([r.asDict() for r in read_table(spark, settings, HISTORY).where(F.col("BATCH_ID") == batch_id)
                  .collect()] if table_exists(spark, settings, HISTORY) else [])
-        return summary(settings, batch_id, rows, wf.name, send_alert)
+        return summary(settings, batch_id, rows, wf.name, send_alert, tuple(t.step for t in wf.tasks))
     return run_task(wf, a.task, spark, settings, DeltaHistory(spark, settings), batch_id,
                     a.force.lower() == "true", send_alert)
 

@@ -201,6 +201,19 @@ def test_task_entry_failure_alert_and_summary_exit(settings):
     assert c.alerts[-1][1] == "Batch BANK_20240131_99: 2 pass / 0 fail of 2 steps"
 
 
+def test_task_entry_summary_fails_when_a_step_never_reported(settings):
+    from migration.workflows import task_entry
+    c, h = Calls(), MemoryHistory()
+    w = wf(c.task(1), c.task(2))
+    s = replace(settings, business_date=D)
+    assert task_entry.run_task(w, "t1", None, s, h, "B", False, c.send) == 0     # step 2 dies, no row
+    assert task_entry.summary(s, "B", h.rows, "w", c.send, (1, 2)) == 1
+    assert c.alerts[-1] == (s.email_dl, "Batch B: 1 pass / 0 fail of 1 steps; 1 step(s) did not report", "ERROR")
+    assert task_entry.summary(s, "B", [], "w", c.send, (1, 2)) == 1              # nothing reported
+    assert task_entry.run_task(w, "t2", None, s, h, "B", False, c.send) == 0     # repair run
+    assert task_entry.summary(s, "B", h.rows, "w", c.send, (1, 2)) == 0
+
+
 def test_bundle_retries_in_process_and_wires_alert_topics():
     j = bundle.job(DAILY_BANKING)
     assert all(t["max_retries"] == 0 for t in j["tasks"])
