@@ -7,6 +7,18 @@
     "email_oncall": {
       "default": "oncall-data@corp.internal"
     },
+    "aws_region": {
+      "default": "us-east-1"
+    },
+    "alert_topic_oncall": {
+      "description": "SNS topic ARN for EMAIL_ONCALL"
+    },
+    "alert_topic_dl": {
+      "description": "SNS topic ARN for EMAIL_DL"
+    },
+    "alert_topic_arn": {
+      "description": "SNS topic ARN for any other recipient"
+    },
     "oncall_sns_destination_id": {
       "description": "notification destination -> SNS"
     },
@@ -59,7 +71,11 @@
               "spark_env_vars": {
                 "ENVIRONMENT": "PROD",
                 "ALERT_BACKEND": "sns",
-                "UC_CATALOG": "${var.catalog}"
+                "UC_CATALOG": "${var.catalog}",
+                "AWS_REGION": "${var.aws_region}",
+                "ALERT_TOPIC_ONCALL": "${var.alert_topic_oncall}",
+                "ALERT_TOPIC_DL": "${var.alert_topic_dl}",
+                "ALERT_TOPIC_ARN": "${var.alert_topic_arn}"
               }
             }
           }
@@ -69,9 +85,7 @@
             "task_key": "load_customer_accounts",
             "description": "Step 1: Load Customer Accounts (/opt/sas/custom/programs/Banking/load_customer_accounts.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -92,9 +106,7 @@
             "task_key": "daily_transaction_processing",
             "description": "Step 2: Daily Transaction Processing (/opt/sas/custom/programs/Banking/daily_transaction_processing.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -120,9 +132,7 @@
             "task_key": "credit_risk_scoring",
             "description": "Step 3: Credit Risk Scoring (/opt/sas/custom/programs/Banking/credit_risk_scoring.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -148,9 +158,7 @@
             "task_key": "monthly_regulatory_reporting",
             "description": "Step 4: Monthly Regulatory Reporting (/opt/sas/custom/programs/Banking/monthly_regulatory_reporting.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -176,6 +184,7 @@
             "task_key": "batch_summary",
             "run_if": "ALL_DONE",
             "job_cluster_key": "batch",
+            "max_retries": 0,
             "depends_on": [
               {
                 "task_key": "load_customer_accounts"
@@ -245,7 +254,11 @@
               "spark_env_vars": {
                 "ENVIRONMENT": "PROD",
                 "ALERT_BACKEND": "sns",
-                "UC_CATALOG": "${var.catalog}"
+                "UC_CATALOG": "${var.catalog}",
+                "AWS_REGION": "${var.aws_region}",
+                "ALERT_TOPIC_ONCALL": "${var.alert_topic_oncall}",
+                "ALERT_TOPIC_DL": "${var.alert_topic_dl}",
+                "ALERT_TOPIC_ARN": "${var.alert_topic_arn}"
               }
             }
           }
@@ -255,9 +268,7 @@
             "task_key": "claims_processing",
             "description": "Step 1: Claims Processing (/opt/sas/custom/programs/Insurance/claims_processing.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -278,9 +289,7 @@
             "task_key": "policy_valuation",
             "description": "Step 2: Policy Valuation (/opt/sas/custom/programs/Insurance/policy_valuation.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -344,7 +353,11 @@
               "spark_env_vars": {
                 "ENVIRONMENT": "PROD",
                 "ALERT_BACKEND": "sns",
-                "UC_CATALOG": "${var.catalog}"
+                "UC_CATALOG": "${var.catalog}",
+                "AWS_REGION": "${var.aws_region}",
+                "ALERT_TOPIC_ONCALL": "${var.alert_topic_oncall}",
+                "ALERT_TOPIC_DL": "${var.alert_topic_dl}",
+                "ALERT_TOPIC_ARN": "${var.alert_topic_arn}"
               }
             }
           }
@@ -354,9 +367,7 @@
             "task_key": "customer_profitability",
             "description": "Step 1: Customer Profitability (/opt/sas/custom/programs/Reports/customer_profitability.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [
@@ -377,9 +388,7 @@
             "task_key": "parent_child_index",
             "description": "Step 2: Parent-Child Index (/opt/sas/custom/programs/Parent-Child-Index.sas)",
             "job_cluster_key": "batch",
-            "max_retries": 2,
-            "min_retry_interval_millis": 30000,
-            "retry_on_timeout": true,
+            "max_retries": 0,
             "spark_python_task": {
               "python_file": "./task_entry.py",
               "parameters": [

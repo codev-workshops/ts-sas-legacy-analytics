@@ -3,16 +3,51 @@
     task_entry.py --workflow daily_banking --task credit_risk_scoring --run-date 2024-01-31 --batch-id ...
     task_entry.py --workflow daily_banking --summary --run-date ... --batch-id ...
 
-A failed step raises, so Databricks marks the task failed, skips the dependent tasks
-(ABORT_ON_ERR=Y) and sends the job's on-failure notification (%sendmail to &EMAIL_ONCALL).
-Databricks retries the task (max_retries); the in-process retry is therefore disabled here.
-The summary task (run_if ALL_DONE) sends the banking DL summary from ARCHIVE.BATCH_HISTORY."""
+Same semantics as the local runner: rerun guard, in-process retries of transient errors only
+(the Databricks task itself has max_retries 0, so a FeedMissing is never retried), atomic
+rollback, one control row per step. A failed step sends the on-call BATCH FAILURE alert and
+exits non-zero, so Databricks skips the dependent tasks (ABORT_ON_ERR=Y). The banking summary
+task (run_if ALL_DONE) sends the DL summary and exits non-zero when any step failed, so the job
+run ends Failed and the job's on_failure notifications fire."""
 from __future__ import annotations
 
 import argparse
 import logging
 import sys
-from dataclasses import replace
+
+from migration.workflows.runner import _alert, run_step
+
+log = logging.getLogger("migration.workflows")
+
+
+def latest_by_step(rows: list[dict]) -> list[dict]:
+    """The last control row of each step in this BATCH_ID (a Databricks repair run reruns a
+    failed task under the same job run id), SKIPPED steps excluded."""
+    last: dict[float, dict] = {}
+    for r in sorted(rows, key=lambda r: r["END_TIME"]):
+        last[r["STEP_NUM"]] = r
+    return [r for _, r in sorted(last.items()) if r["STATUS"] != "SKIPPED"]
+
+
+def summary(settings, batch_id: str, rows: list[dict], workflow: str, sender) -> int:
+    ran = latest_by_step(rows)
+    p, f = sum(r["STATUS"] == "PASS" for r in ran), sum(r["STATUS"] == "FAIL" for r in ran)
+    _alert(settings, settings.email_dl, f"Batch {batch_id}: {p} pass / {f} fail of {len(ran)} steps",
+           "See ARCHIVE.BATCH_HISTORY for details.", "ERROR" if f else "INFO", workflow, sender)
+    return 1 if f else 0
+
+
+def run_task(wf, key: str, spark, settings, history, batch_id: str, force: bool, sender) -> int:
+    task = wf.task(key)
+    res = run_step(task, spark, settings, settings.business_date, history, batch_id, force=force)
+    if res.status != "FAIL":
+        return 0
+    if settings.abort_on_err:
+        _alert(settings, settings.email_oncall, f"BATCH FAILURE: {batch_id} at step {task.step}",
+               f"Step {task.step} ({task.name}) failed with {res.error}. Batch halted. "
+               f"Repair the run from task {task.key}.", "CRITICAL", wf.name, sender)
+    log.error("step %s (%s) failed: %s", task.step, task.name, res.error)
+    return 1
 
 
 def main(argv=None) -> int:
@@ -28,28 +63,21 @@ def main(argv=None) -> int:
     from pyspark.sql import functions as F
 
     from migration.config.settings import load_settings
-    from migration.config.sources import read_table
+    from migration.config.sources import read_table, table_exists
     from migration.config.spark import get_spark
     from migration.utils.alerting import send_alert
-    from migration.workflows.runner import HISTORY, DeltaHistory, batch_prefix, run_step
+    from migration.workflows.runner import HISTORY, DeltaHistory, batch_prefix
     from migration.workflows.tasks import WORKFLOWS
     wf = WORKFLOWS[a.workflow]
     settings = load_settings(business_date=a.run_date or None)
     spark = get_spark(settings, a.workflow)
     batch_id = batch_prefix(wf, settings.business_date) + a.batch_id
     if a.summary:
-        rows = (read_table(spark, settings, HISTORY).where(F.col("BATCH_ID") == batch_id)
-                .where(F.col("STATUS") != "SKIPPED").collect())
-        p, f = sum(r.STATUS == "PASS" for r in rows), sum(r.STATUS == "FAIL" for r in rows)
-        send_alert(settings, settings.email_dl, f"Batch {batch_id}: {p} pass / {f} fail of {len(rows)} steps",
-                   "See ARCHIVE.BATCH_HISTORY for details.", "ERROR" if f else "INFO", a.workflow)
-        return 0
-    task = replace(wf.task(a.task), max_retries=0)
-    res = run_step(task, spark, settings, settings.business_date, DeltaHistory(spark, settings), batch_id,
-                   force=a.force.lower() == "true")
-    if res.status == "FAIL":
-        raise SystemExit(f"step {task.step} ({task.name}) failed: {res.error}")
-    return 0
+        rows = ([r.asDict() for r in read_table(spark, settings, HISTORY).where(F.col("BATCH_ID") == batch_id)
+                 .collect()] if table_exists(spark, settings, HISTORY) else [])
+        return summary(settings, batch_id, rows, wf.name, send_alert)
+    return run_task(wf, a.task, spark, settings, DeltaHistory(spark, settings), batch_id,
+                    a.force.lower() == "true", send_alert)
 
 
 if __name__ == "__main__":

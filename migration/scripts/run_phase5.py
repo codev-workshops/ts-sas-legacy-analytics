@@ -11,6 +11,8 @@ Scenarios (alerts go to a moto SNS with SQS subscribers, so every notification i
       run, on-call BATCH FAILURE alert, DL summary 1 pass / 1 fail
   S4  daily_insurance 01FEB2024 through the CLI with no claims feed: exit status 1, on-call alert
   S5  the feed arrives; daily_banking 01FEB2024 rerun: step 1 SKIPPED (already passed), 2-4 PASS
+  S6  SNS on-call topic gone + a transient error after claims_processing's appends: the SIU alert
+      failure is logged, the failed attempt is rolled back, the retry passes, rows appended once
 """
 from __future__ import annotations
 
@@ -33,9 +35,14 @@ from migration.workflows.runner import HISTORY, run_batch
 from migration.workflows.tasks import DAILY_BANKING, DAILY_INSURANCE, MONTHLY_REPORTS
 
 D1, D2 = date(2024, 1, 31), date(2024, 2, 1)
+# banking outputs the OpenSAS harness does not export: reference re-derived from the golden inputs
+BANKING_EXTRA = {"reports__capital_adequacy": ("REPORTS.CAPITAL_ADEQUACY", ["REPORT_MONTH"]),
+                 "reports__risk_summary": ("REPORTS.RISK_SUMMARY", ["ACCOUNT_TYPE", "NEW_RISK_RATING"]),
+                 "curated__risk_migration": ("CURATED.RISK_MIGRATION", ["ACCOUNT_ID"]),
+                 "curated__running_balances": ("CURATED.RUNNING_BALANCES", ["TRANSACTION_ID"])}
 OUTPUTS = ([t for t, *_ in BANKING.values()] + [t for t, _ in INSURANCE.values()] +
            [t for t, _ in REPORTS.values()] + [f"CURATED.PCI_{k.upper()}" for k in PCI] +
-           ["STG_INS.CLAIMS_REVIEW_QUEUE", "CURATED.RUNNING_BALANCES"])
+           [t for t, _ in BANKING_EXTRA.values()])
 
 
 class Sns:
@@ -104,6 +111,9 @@ def parity(spark, settings) -> list[dict]:
         else:
             add(compare(read_table(spark, settings, t), f"{g}.csv", table=t, keys=k, presence_only=p), "SAS golden",
                 "per-run timestamps presence-only" if p else "")
+    for g, (t, k) in BANKING_EXTRA.items():
+        add(compare(read_table(spark, settings, t), REFERENCE / f"{g}.csv", table=t, keys=k),
+            "reference from SAS golden inputs")
     for g, (t, k) in INSURANCE.items():
         add(compare(read_table(spark, settings, t), REFERENCE / f"{g}.csv", table=t, keys=k), "independent reference")
     for g, (t, k) in REPORTS.items():
@@ -182,8 +192,9 @@ def main() -> int:
     check(res, "S1 batches pass for 31JAN2024", rb.ok and ri.ok and rr.ok,
           {"banking": statuses(rb), "insurance": statuses(ri), "reports": statuses(rr)})
     check(res, "S1 transient error retried once", attempts.get("credit_risk_scoring") == 2, attempts)
-    check(res, "S1 DL summary alert", alerts["DL"] == [f"Batch {rb.batch_id}: 4 pass / 0 fail of 4 steps"]
-          and not alerts["ONCALL"], alerts)
+    check(res, "S1 alerts: DL summary, SIU to on-call, no failure alert",
+          alerts["DL"] == [f"Batch {rb.batch_id}: 4 pass / 0 fail of 4 steps"]
+          and alerts["ONCALL"] == ["SIU ALERT: 7 high-risk claims on 31JAN2024"] and not alerts["DEFAULT"], alerts)
     par = parity(spark, settings)
     check(res, "S1 parity: every output matches", all(r["ok"] for r in par),
           [r for r in par if not r["ok"]] or f"{len(par)} datasets")
@@ -226,6 +237,26 @@ def main() -> int:
     rs = run_batch(DAILY_BANKING, spark, settings, D2)
     check(res, "S5 feed arrives, rerun 01FEB2024 resumes at step 2",
           rs.ok and statuses(rs) == [(1, "SKIPPED"), (2, "PASS"), (3, "PASS"), (4, "PASS")], statuses(rs))
+    os.environ.pop("ALERT_TOPIC_ONCALL")
+    os.environ.pop("ALERT_TOPIC_ARN")
+    claims = DAILY_INSURANCE.task("claims_processing")
+    state = {"n": 0}
+
+    def fail_after_appends(spark_, s):
+        out = claims.fn(spark_, s)
+        state["n"] += 1
+        if state["n"] == 1:
+            raise ConnectionError("injected failure after the appends")
+        return out
+    before = counts(spark, settings)
+    r6 = run_batch(replace(DAILY_INSURANCE, tasks=(replace(claims, fn=fail_after_appends, retry_delay_s=0),)),
+                   spark, settings, D1, force=True, sleep=lambda s: None)
+    after = counts(spark, settings)
+    delta = {t: after[t] - before.get(t, 0) for t in claims.outputs}
+    check(res, "S6 alert transport down + failure after appends: rolled back, appended once",
+          r6.ok and r6.steps[0].attempts == 2 and r6.steps[0].stats.get("alert_sent") is False
+          and delta == {"STG_INS.CLAIMS_REGISTER": 68, "STG_INS.CLAIMS_REVIEW_QUEUE": 26, "STG_INS.FRAUD_ALERTS": 7},
+          {"steps": statuses(r6), "attempts": r6.steps[0].attempts, "stats": r6.steps[0].stats, "appended": delta})
     sns.mock.stop()
 
     ok = all(r["ok"] for r in res)

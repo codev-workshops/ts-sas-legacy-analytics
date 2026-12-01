@@ -15,6 +15,8 @@ Control-M rerun                             | rerun guard: a step that already P
                                             |   so a rerun does not append its rows twice
 (none)                                      | retries: transient errors are retried `max_retries`
                                             |   times; deterministic errors fail at once
+partial PROC APPENDs left by a failed step  | atomic steps: a failed attempt's Delta outputs are
+                                            |   restored to their pre-attempt versions (`outputs`)
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ class Task:
     fn: Callable                               # fn(spark, settings) -> dict, settings.business_date = run date
     max_retries: int = 2
     retry_delay_s: float = 30.0
+    outputs: tuple[str, ...] = ()              # Delta tables the step writes; rolled back if it fails
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,29 @@ def _alert(settings, to, subject, body, severity, job, sender):
         log.exception("alert failed: %s", subject)
 
 
+def snapshot(spark, settings, tables) -> dict[str, int | None]:
+    """Delta version of each Delta output before an attempt (JDBC outputs are not versioned)."""
+    if spark is None or not tables:
+        return {}
+    from migration.utils.delta_io import table_version
+    return {t: table_version(spark, settings, t) for t in tables
+            if settings.library(t.split(".", 1)[0]).jdbc is None}
+
+
+def rollback(spark, settings, snap: dict[str, int | None]) -> list[str]:
+    """Return every output to its pre-attempt version, so a failed attempt leaves no partial
+    appends and a retry or rerun does not duplicate rows. Returns the tables restored."""
+    from migration.utils.delta_io import restore_version, table_version
+    done = []
+    for t, v in snap.items():
+        if table_version(spark, settings, t) != v:
+            restore_version(spark, settings, t, v)
+            done.append(t)
+    if done:
+        log.warning("rolled back %s", ", ".join(f"{t}@{snap[t]}" for t in done))
+    return done
+
+
 def run_step(task: Task, spark, settings, run_date: date, history, batch_id: str, force: bool = False,
              sleep=time.sleep) -> StepResult:
     """Run one step with the rerun guard and retries, and append its control row."""
@@ -179,12 +205,19 @@ def run_step(task: Task, spark, settings, run_date: date, history, batch_id: str
     while True:
         attempt += 1
         log.info("step %s (%s) attempt %s, run date %s", task.step, task.name, attempt, run_date)
+        snap = snapshot(spark, step_settings, task.outputs)
         try:
             stats = task.fn(spark, step_settings) or {}
             res = StepResult(task, "PASS", start, datetime.now(), attempt, stats=stats)
             break
         except Exception as e:                                     # noqa: BLE001 - SYSCC > 4
             msg = f"{type(e).__name__}: {e}"
+            try:
+                rollback(spark, step_settings, snap)
+            except Exception as rb:                                # noqa: BLE001 - cannot retry safely
+                msg += f" | ROLLBACK FAILED: {type(rb).__name__}: {rb}"
+                log.error("step %s (%s) rollback failed: %s", task.step, task.name, rb)
+                attempt = task.max_retries + 1
             if isinstance(e, fatal) or attempt > task.max_retries:
                 log.error("step %s (%s) FAILED: %s\n%s", task.step, task.name, msg, traceback.format_exc())
                 res = StepResult(task, "FAIL", start, datetime.now(), attempt, error=msg)

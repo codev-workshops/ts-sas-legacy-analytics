@@ -14,6 +14,8 @@ from migration.workflows.tasks import WORKFLOWS
 
 OUT = Path(__file__).with_name("databricks.yml")
 ENTRY = "./task_entry.py"
+# send_alert's distribution lists -> ALERT_TOPIC_<list> (ARN = the default list)
+ALERT_LISTS = {"ONCALL": "EMAIL_ONCALL", "DL": "EMAIL_DL", "ARN": "any other recipient"}
 
 
 def _params(wf, extra):
@@ -25,8 +27,10 @@ def job(wf) -> dict:
     tasks, prev = [], None
     for t in sorted(wf.tasks, key=lambda t: t.step):
         d = {"task_key": t.key, "description": f"Step {t.step}: {t.name} ({t.program})",
-             "job_cluster_key": "batch", "max_retries": t.max_retries,
-             "min_retry_interval_millis": int(t.retry_delay_s * 1000), "retry_on_timeout": True,
+             "job_cluster_key": "batch",
+             # transient errors are retried inside task_entry (t.max_retries); a Databricks retry
+             # would also retry FeedMissing and add a FAIL control row per attempt
+             "max_retries": 0,
              "spark_python_task": {"python_file": ENTRY,
                                    "parameters": _params(wf, ["--task", t.key, "--force",
                                                               "{{job.parameters.force}}"])}}
@@ -35,7 +39,7 @@ def job(wf) -> dict:
         tasks.append(d)
         prev = t.key
     if wf.summary_alert:
-        tasks.append({"task_key": "batch_summary", "run_if": "ALL_DONE", "job_cluster_key": "batch",
+        tasks.append({"task_key": "batch_summary", "run_if": "ALL_DONE", "job_cluster_key": "batch", "max_retries": 0,
                       "depends_on": [{"task_key": t.key} for t in wf.tasks],
                       "spark_python_task": {"python_file": ENTRY, "parameters": _params(wf, ["--summary"])}})
     return {"name": f"{wf.name} ({wf.prefix})", "max_concurrent_runs": 1,
@@ -46,14 +50,18 @@ def job(wf) -> dict:
             "webhook_notifications": {"on_failure": [{"id": "${var.oncall_sns_destination_id}"}]},
             "job_clusters": [{"job_cluster_key": "batch", "new_cluster": {
                 "spark_version": "15.4.x-scala2.12", "node_type_id": "${var.node_type_id}", "num_workers": 2,
-                "spark_env_vars": {"ENVIRONMENT": "PROD", "ALERT_BACKEND": "sns",
-                                   "UC_CATALOG": "${var.catalog}"}}}],
+                "spark_env_vars": {"ENVIRONMENT": "PROD", "ALERT_BACKEND": "sns", "UC_CATALOG": "${var.catalog}",
+                                   "AWS_REGION": "${var.aws_region}",
+                                   **{f"ALERT_TOPIC_{k}": f"${{var.alert_topic_{k.lower()}}}" for k in ALERT_LISTS}}}}],
             "tasks": tasks}
 
 
 def render() -> str:
     bundle = {"bundle": {"name": "sas-migration-batch"},
               "variables": {"email_oncall": {"default": "oncall-data@corp.internal"},
+                            "aws_region": {"default": "us-east-1"},
+                            **{f"alert_topic_{k.lower()}": {"description": f"SNS topic ARN for {d}"}
+                               for k, d in ALERT_LISTS.items()},
                             "oncall_sns_destination_id": {"description": "notification destination -> SNS"},
                             "node_type_id": {"default": "i3.xlarge"}, "catalog": {"default": "finance"}},
               "resources": {"jobs": {name: job(wf) for name, wf in WORKFLOWS.items()}}}

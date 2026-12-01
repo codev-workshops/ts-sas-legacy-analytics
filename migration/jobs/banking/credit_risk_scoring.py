@@ -12,7 +12,7 @@ from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
 from migration.utils.delta_io import proc_append
-from migration.utils.sasdates import le, lt, sql_join
+from migration.utils.sasdates import gt, le, lt, sql_join
 from migration.utils.summary import class_groupby
 
 MODEL_ID = "CRM-2023-Q4-v2"
@@ -99,10 +99,10 @@ def migration_matrix(scored: DataFrame, accts: DataFrame, score_date: date) -> D
     a = accts.where(F.col("SNAPSHOT_DATE") == F.lit(score_date)).select("ACCOUNT_ID", "RISK_RATING")
     j = sql_join(scored.select("ACCOUNT_ID", "NEW_RISK_RATING", "PD", "EXPECTED_LOSS"), a, "ACCOUNT_ID", "inner")
     prev, curr = F.col("RISK_RATING"), F.col("NEW_RISK_RATING")
-    return (j.where(prev.isNull() | (prev != curr))
+    return (j.where(prev.isNull() | ~prev.eqNullSafe(curr))                  # SAS ne / is null
             .select(F.lit(score_date).alias("SCORE_DATE"), "ACCOUNT_ID", prev.alias("PREV_RATING"),
                     curr.alias("CURR_RATING"),
-                    F.when(prev.isNull(), "NEW").when(curr < prev, "UPGRADE").when(curr > prev, "DOWNGRADE")
+                    F.when(prev.isNull(), "NEW").when(lt(curr, prev), "UPGRADE").when(gt(curr, prev), "DOWNGRADE")
                     .otherwise("STABLE").alias("MIGRATION_DIRECTION"), "PD", "EXPECTED_LOSS"))
 
 

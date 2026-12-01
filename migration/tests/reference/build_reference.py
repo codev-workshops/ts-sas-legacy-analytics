@@ -1,5 +1,6 @@
 """Independent expected outputs for the programs OpenSAS cannot run faithfully
-(insurance, Parent-Child-Index, customer_profitability). NOT SAS-generated: plain-Python, row-at-a-time
+(insurance, Parent-Child-Index, customer_profitability), plus the four banking outputs
+the harness does not export (see banking_extra). NOT SAS-generated: plain-Python, row-at-a-time
 re-implementations of the SAS DATA step / PROC SQL semantics, written without
 Spark so they share no code with migration/jobs. Output: /data/sas/golden/reference/.
 
@@ -10,7 +11,7 @@ from __future__ import annotations
 import csv
 import json
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
@@ -398,8 +399,83 @@ def profitability():
     return res
 
 
+CREDIT, DEBIT, SIGNED = {"DEP", "INT", "REF", "REV"}, {"WDR", "PMT", "FEE", "CHG"}, {"TRF", "ADJ"}
+
+
+def banking_extra():
+    """The four banking outputs the OpenSAS harness does not export, for 31JAN2024, re-derived from
+    the SAS golden tables they are computed from: REPORTS.CAPITAL_ADEQUACY (from MONTHLY_RWA),
+    REPORTS.RISK_SUMMARY and CURATED.RISK_MIGRATION (from RISK_SCORES + CUST_ACCOUNTS_DAILY),
+    CURATED.RUNNING_BALANCES (from DAILY_TRANSACTIONS + CUST_ACCOUNTS_DAILY)."""
+    me = (RUN - EPOCH).days
+    res = {}
+    tot = ssum([_f(r["RWA"]) for r in _golden("reports__monthly_rwa")])
+    caps = {"CET1": (50000000.0, 4.5), "TIER1": (65000000.0, 6.0), "TOTAL_CAPITAL": (80000000.0, 8.0)}
+    row = {"REPORT_MONTH": f"{RUN:%Y%m}", "TOTAL_RWA": tot, "CET1_CAPITAL": 50000000.0,
+           "TIER1_CAPITAL": 65000000.0, "TOTAL_CAPITAL": 80000000.0}
+    for k, (cap, minimum) in caps.items():
+        ratio = None if tot is None or tot == 0 else cap / tot * 100
+        row[f"{k}_RATIO"] = ratio if gt(tot, 0) else None
+        row[f"{k}_STATUS"] = "PASS" if tot == 0 else "PASS" if ge(ratio, minimum) else "FAIL"
+    res["reports__capital_adequacy"] = write("reports__capital_adequacy", list(row), [row])
+
+    scores = _golden("curated__risk_scores")
+    acct = defaultdict(list)
+    for r in _golden("stg_bank__cust_accounts_daily"):
+        if _f(r["SNAPSHOT_DATE"]) == me:
+            acct[r["ACCOUNT_ID"]].append(r)
+    grp = defaultdict(list)                     # PROC MEANS NWAY: rows with a missing class are dropped
+    for r in scores:
+        if r["ACCOUNT_TYPE"] is not None and _f(r["NEW_RISK_RATING"]) is not None:
+            grp[(r["ACCOUNT_TYPE"], _f(r["NEW_RISK_RATING"]))].append(r)
+    out = []
+    for (t, k), rs in sorted(grp.items()):
+        def vals(c): return [_f(r[c]) for r in rs if _f(r[c]) is not None]
+        pd_, lgd = vals("PD"), vals("LGD")
+        out.append({"ACCOUNT_TYPE": t, "NEW_RISK_RATING": k, "N_ACCOUNTS": float(len(pd_)),
+                    "AVG_PD": sum(pd_) / len(pd_) if pd_ else None, "AVG_LGD": sum(lgd) / len(lgd) if lgd else None,
+                    "TOTAL_EAD": ssum(vals("EAD")), "TOTAL_EL": ssum(vals("EXPECTED_LOSS"))})
+    res["reports__risk_summary"] = write("reports__risk_summary", list(out[0]), out)
+
+    out = []
+    for s in scores:
+        cur = _f(s["NEW_RISK_RATING"])
+        for a in acct.get(s["ACCOUNT_ID"], []):
+            prev = _f(a["RISK_RATING"])
+            if prev is not None and prev == cur:
+                continue
+            d = "NEW" if prev is None else "UPGRADE" if lt(cur, prev) else "DOWNGRADE" if gt(cur, prev) else "STABLE"
+            out.append({"SCORE_DATE": RUN, "ACCOUNT_ID": s["ACCOUNT_ID"], "PREV_RATING": prev, "CURR_RATING": cur,
+                        "MIGRATION_DIRECTION": d, "PD": _f(s["PD"]), "EXPECTED_LOSS": _f(s["EXPECTED_LOSS"])})
+    res["curated__risk_migration"] = write("curated__risk_migration", list(out[0]), out)
+
+    with open(CSV / "raw_bank" / f"TXN_FEED_{RUN:%Y%m%d}.csv", newline="") as f:
+        feed = {r["TRANSACTION_ID"].strip() for r in csv.DictReader(f)}
+    txns = [r for r in _golden("curated__daily_transactions") if r["TRANSACTION_ID"] in feed]
+    assert len({r["TRANSACTION_ID"] for r in txns}) == len(txns)
+    bal = defaultdict(list)                     # SAS: left join on ACCOUNT_ID alone (all snapshots)
+    for rs in (_golden("stg_bank__cust_accounts_daily"),):
+        for r in rs:
+            bal[r["ACCOUNT_ID"]].append(_f(r["CURRENT_BALANCE"]))
+    rows = [(t, b) for t in txns for b in (bal.get(t["ACCOUNT_ID"]) or [None])]
+    rows.sort(key=lambda x: (_key(x[0]["ACCOUNT_ID"]), _f(x[0]["TRANSACTION_DATE"]), _key(x[0]["TRANSACTION_ID"])))
+    out, last, rb = [], object(), None
+    for t, pre in rows:
+        if t["ACCOUNT_ID"] != last:
+            last, rb = t["ACCOUNT_ID"], pre
+        typ, amt = t["TRANSACTION_TYPE"], _f(t["TRANSACTION_AMOUNT"])
+        if typ in CREDIT or typ in SIGNED:
+            rb = None if rb is None or amt is None else rb + amt
+        elif typ in DEBIT:
+            rb = None if rb is None or amt is None else rb - abs(amt)
+        out.append({"ACCOUNT_ID": t["ACCOUNT_ID"], "TRANSACTION_DATE": EPOCH + timedelta(days=int(_f(t["TRANSACTION_DATE"]))),
+                    "TRANSACTION_ID": t["TRANSACTION_ID"], "RUNNING_BALANCE": rb})
+    res["curated__running_balances"] = write("curated__running_balances", list(out[0]), out)
+    return res
+
+
 def main():
-    counts = {**claims(), **valuation(), **pci(), **profitability()}
+    counts = {**claims(), **valuation(), **pci(), **profitability(), **banking_extra()}
     (OUT / "manifest.json").write_text(json.dumps(
         {"generated_by": "migration/tests/reference/build_reference.py (independent Python reference, NOT SAS)",
          "business_date": RUN.isoformat(), "row_counts": counts}, indent=2))

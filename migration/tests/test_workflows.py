@@ -119,3 +119,91 @@ def test_bundle_is_generated_and_chains_tasks():
     assert all(t["depends_on"] == [{"task_key": keys[i]}] for i, t in enumerate(j["tasks"][1:4]))
     assert j["tasks"][-1]["run_if"] == "ALL_DONE" and j["max_concurrent_runs"] == 1
     assert set(WORKFLOWS) == {"daily_banking", "daily_insurance", "monthly_reports"}
+
+
+def test_notify_logs_transport_failure_and_jobs_alert_oncall(settings, monkeypatch):
+    import re
+    from pathlib import Path
+
+    from migration.utils.alerting import notify
+    monkeypatch.setenv("ALERT_BACKEND", "sns")
+    for k in ("ALERT_TOPIC_ONCALL", "ALERT_TOPIC_DL", "ALERT_TOPIC_ARN"):
+        monkeypatch.delenv(k, raising=False)
+    assert notify(settings, to=settings.email_oncall, subject="s", sns_client=object()) is False
+    with pytest.raises(ValueError):
+        notify(settings, to="", subject="s")
+    jobs = Path(__file__).resolve().parents[1] / "jobs"
+    for p in jobs.rglob("*.py"):
+        src = p.read_text()
+        assert "send_alert(" not in src, f"{p.name}: in-job alerts go through notify()"
+        assert not re.search(r'to="[A-Z]+"', src), f"{p.name}: use settings.email_* (SAS &EMAIL_*)"
+
+
+def test_task_outputs_cover_every_job_write():
+    import inspect
+    import re
+    from migration.workflows.tasks import MONTHLY_REPORTS, PCI_OUTPUTS
+    from migration.scripts.run_phase3 import PCI
+    assert set(PCI_OUTPUTS) == {f"CURATED.PCI_{k.upper()}" for k in PCI}
+    for wf_ in (DAILY_BANKING, DAILY_INSURANCE, MONTHLY_REPORTS):
+        for t in wf_.tasks:
+            src = inspect.getsource(inspect.getmodule(__import__(f"migration.jobs.{_pkg(t.key)}.{t.key}",
+                                                                 fromlist=["run"])))
+            written = set(re.findall(r'(?:write_table|proc_append)\((?:[^()]|\([^()]*\))*?"([A-Z_]+\.[A-Z0-9_]+)"', src))
+            assert written <= set(t.outputs), (t.key, written - set(t.outputs))
+
+
+def _pkg(key):
+    return {"claims_processing": "insurance", "policy_valuation": "insurance", "customer_profitability": "reports",
+            "parent_child_index": "hierarchy"}.get(key, "banking")
+
+
+def test_failed_attempt_is_rolled_back_so_retry_appends_once(spark, settings, tmp_path):
+    from migration.config.sources import read_table, table_exists, write_table
+    s = replace(settings, lakehouse=tmp_path)
+    write_table(spark.range(3).toDF("X"), s, "CURATED.RB_BASE")
+    calls = {"n": 0}
+
+    def fn(sp, st):
+        calls["n"] += 1
+        write_table(sp.range(2).toDF("X"), st, "CURATED.RB_BASE", mode="append")
+        write_table(sp.range(1).toDF("X"), st, "CURATED.RB_NEW", mode="append")
+        if calls["n"] < 3:
+            raise ConnectionError("reset after the appends")
+        return {}
+    t = Task(1, "t", "T", "/p.sas", fn, max_retries=2, retry_delay_s=0, outputs=("CURATED.RB_BASE", "CURATED.RB_NEW"))
+    r = run_batch(wf(t, summary=False), spark, s, run_date=D, history=MemoryHistory(), sender=Calls().send)
+    assert r.ok and r.steps[0].attempts == 3
+    assert read_table(spark, s, "CURATED.RB_BASE").count() == 5 and read_table(spark, s, "CURATED.RB_NEW").count() == 1
+    t = replace(t, fn=lambda sp, st: (write_table(sp.range(2).toDF("X"), st, "CURATED.RB_BASE", mode="append"),
+                                      write_table(sp.range(1).toDF("X"), st, "CURATED.RB_NEW2", mode="append"),
+                                      1 / 0), outputs=("CURATED.RB_BASE", "CURATED.RB_NEW2"))
+    r = run_batch(wf(t, summary=False), spark, s, run_date=D, history=MemoryHistory(), sender=Calls().send)
+    assert not r.ok and read_table(spark, s, "CURATED.RB_BASE").count() == 5
+    assert not table_exists(spark, s, "CURATED.RB_NEW2")
+
+
+def test_task_entry_failure_alert_and_summary_exit(settings):
+    from datetime import datetime
+
+    from migration.workflows import task_entry
+    c, h = Calls(), MemoryHistory()
+    w = wf(c.task(1), c.task(2, FeedMissing("no feed")))
+    s = replace(settings, business_date=D)
+    assert task_entry.run_task(w, "t1", None, s, h, "BANK_20240131_99", False, c.send) == 0
+    assert task_entry.run_task(w, "t2", None, s, h, "BANK_20240131_99", False, c.send) == 1
+    assert h.rows[-1]["ATTEMPTS"] == 1.0 and c.alerts == [(s.email_oncall, "BATCH FAILURE: BANK_20240131_99 at step 2",
+                                                          "CRITICAL")]
+    assert task_entry.summary(s, "BANK_20240131_99", h.rows, "w", c.send) == 1
+    assert c.alerts[-1] == (s.email_dl, "Batch BANK_20240131_99: 1 pass / 1 fail of 2 steps", "ERROR")
+    later = {**h.rows[-1], "STATUS": "PASS", "END_TIME": datetime(2999, 1, 1)}         # repair run
+    assert task_entry.summary(s, "BANK_20240131_99", h.rows + [later], "w", c.send) == 0
+    assert c.alerts[-1][1] == "Batch BANK_20240131_99: 2 pass / 0 fail of 2 steps"
+
+
+def test_bundle_retries_in_process_and_wires_alert_topics():
+    j = bundle.job(DAILY_BANKING)
+    assert all(t["max_retries"] == 0 for t in j["tasks"])
+    env = j["job_clusters"][0]["new_cluster"]["spark_env_vars"]
+    assert {"ALERT_TOPIC_ONCALL", "ALERT_TOPIC_DL", "ALERT_TOPIC_ARN"} <= set(env) and env["ALERT_BACKEND"] == "sns"
+    assert "depends_on" not in bundle.job(DAILY_INSURANCE)["tasks"][0]
