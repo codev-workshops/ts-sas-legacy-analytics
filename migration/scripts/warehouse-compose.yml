@@ -1,0 +1,25 @@
+# Local stand-ins for the production warehouses the SAS LIBNAMEs point at.
+#   ORA_DW  (libname ORA_DW oracle path=FINPROD schema=DW_BANKING) -> Oracle Free 23ai
+#   TERA_DW (libname TERA_DW teradata database=ANALYTICS)           -> Postgres 16
+# Teradata has no locally runnable engine; Postgres serves the same JDBC contract.
+name: sas-migration-warehouse
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    environment:
+      ORACLE_PASSWORD: ${ORA_SYS_PWD:-oracle}
+      APP_USER: DW_BANKING
+      APP_USER_PASSWORD: ${ORA_PWD:-dw_banking}
+    ports: ["1521:1521"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+  teradata_standin:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: analytics
+      POSTGRES_USER: ${TERA_UID:-analytics}
+      POSTGRES_PASSWORD: ${TERA_PWD:-analytics}
+    ports: ["5433:5432"]
