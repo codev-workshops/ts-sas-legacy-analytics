@@ -199,7 +199,8 @@ def _sas_name(raw: Column, prefix: str | None) -> Column:
 
 def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequence[str] | str | None = None,
               id: str | None = None, prefix: str | None = None, name: str | None = "_NAME_",
-              col: str | None = None, sort: bool = True, copy: Sequence[str] | None = None) -> DataFrame:
+              col: Sequence[str] | str | None = None, sort: bool = True,
+              copy: Sequence[str] | None = None) -> DataFrame:
     """PROC TRANSPOSE: one output row per BY group x VAR variable.
 
     - var default: every numeric column not in BY/ID (as PROC TRANSPOSE).
@@ -213,11 +214,16 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
     - ID names are case-insensitive (the first spelling is kept); date and
       timestamp IDs use DATE9./DATETIME18. names (_31JAN2024).
     - copy: output row n of each BY group gets the copy columns of input row n.
-    - name=None drops _NAME_; col renames COL1 when there is a single column.
+    - name=None drops _NAME_; col= (%transpose COL=) renames COL1..n (or
+      PREFIX1..n) in order to the listed names; extra columns keep their names,
+      extra names log a warning; col= with id= raises ParmError, as the macro does.
     """
     from migration.utils.formats import best
 
     by = by.split() if isinstance(by, str) else list(by or [])
+    cols = col.split() if isinstance(col, str) else list(col or [])
+    if cols and id:
+        raise ParmError("Only one of COL or ID parameters can be specified - you cannot specify both")
     if isinstance(var, str):
         var = var.split()
     excluded = {c.upper() for c in by + ([id] if id else []) + list(copy or [])}
@@ -235,7 +241,7 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
             return c.cast("double")
         if isinstance(types[v.upper()], T.StringType):
             return c
-        return F.when(c.isNull(), F.lit(None).cast("string")).otherwise(best(c))
+        return best(c)  # SAS transposes the formatted value: missing -> "."
 
     seq = "__seq"
     d = df.withColumn("__ord", F.monotonically_increasing_id())
@@ -299,8 +305,10 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
     out = out.orderBy(*by, "__vi") if sort else out.orderBy("__vi")
     out = out.drop("__vi")
     out = out.drop("__name") if name is None else out.withColumnRenamed("__name", name)
-    if col and len(keys) == 1:
-        out = out.withColumnRenamed(keys[0], col)
+    for k, new in zip(keys, cols):
+        out = out.withColumnRenamed(k, new)
+    if len(cols) > len(keys):
+        log.warning("transpose: COL= lists %d names but there are only %d columns", len(cols), len(keys))
     return out
 
 

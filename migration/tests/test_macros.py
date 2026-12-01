@@ -287,3 +287,20 @@ def test_best_matches_sas_put(golden):
 def test_transpose_tiny_numeric_ids_are_distinct(spark):
     df = spark.createDataFrame([("A", 1e-11, 1.0), ("A", 2e-11, 2.0)], "k string, i double, n double")
     assert M.transpose(df, by="k", var="n", id="i").columns == ["k", "_NAME_", "_1EN11", "_2EN11"]
+
+
+def test_transpose_col_renames_like_macro(spark, caplog):
+    df = spark.createDataFrame([("g", 1.0), ("g", 2.0), ("g", 3.0)], "g string, x double")
+    assert M.transpose(df, by="g", var="x", col="measures").columns == ["g", "_NAME_", "measures", "COL2", "COL3"]
+    assert M.transpose(df, by="g", var="x", col=["a", "b", "c"]).columns == ["g", "_NAME_", "a", "b", "c"]
+    assert M.transpose(df, by="g", var="x", prefix="v", col="a b").columns == ["g", "_NAME_", "a", "b", "v3"]
+    with caplog.at_level("WARNING"):
+        M.transpose(df, by="g", var="x", col="a b c d")
+    assert "only 3 columns" in caplog.text
+    with pytest.raises(ParmError, match="Only one of COL or ID"):
+        M.transpose(df, by="g", var="x", id="x", col="a")
+
+
+def test_transpose_mixed_missing_numeric_is_dot(spark):
+    df = spark.createDataFrame([("A", None, "c")], "g string, x double, c string")
+    assert [tuple(r) for r in M.transpose(df, by="g", var="x c").collect()] == [("A", "x", "."), ("A", "c", "c")]
