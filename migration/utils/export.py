@@ -50,14 +50,18 @@ def export_xlsx(data, path: str | Path, sheet: str, replace: bool = True,
     cols, rows = _rows(data)
     if path.exists():
         wb = load_workbook(path)
-        if sheet in wb.sheetnames:
+        # Excel (and PROC EXPORT SHEET=) treat sheet names case-insensitively
+        same = [n for n in wb.sheetnames if n.casefold() == sheet.casefold()]
+        if same:
             if not replace:
-                raise FileExistsError(f"sheet {sheet!r} already exists in {path}; specify replace")
-            idx = wb.sheetnames.index(sheet)
-            del wb[sheet]
+                raise FileExistsError(f"sheet {same[0]!r} already exists in {path}; specify replace")
+            idx = wb.sheetnames.index(same[0])
+            del wb[same[0]]
             ws = wb.create_sheet(sheet, idx)
         else:
             ws = wb.create_sheet(sheet)
+        if ws.title != sheet:
+            raise ValueError(f"openpyxl renamed sheet {sheet!r} to {ws.title!r}")
     else:
         wb = Workbook()
         ws = wb.active

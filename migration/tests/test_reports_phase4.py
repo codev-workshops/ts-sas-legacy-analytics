@@ -96,3 +96,15 @@ def test_customer_id_null_account_matches_like_sas(spark, monkeypatch):
     got = sorted((r.TRANSACTION_ID, r.CUSTOMER_ID) for r in P.with_customer_id(spark, None, t).collect())
     assert got == [("T1", "CNULL"), ("T2", "C1")]
     assert P.with_customer_id(spark, None, m) is m                 # already has CUSTOMER_ID
+
+
+def test_export_xlsx_sheet_names_case_insensitive(spark, tmp_path):
+    f = tmp_path / "C.xlsx"
+    a = spark.createDataFrame([("X",)], "K string")
+    export_xlsx(a, f, "S1")
+    export_xlsx(a, f, "Other")
+    export_xlsx(a.where("K = 'none'"), f, "s1")                    # replaces S1 in place
+    assert load_workbook(f).sheetnames == ["s1", "Other"]
+    assert read_xlsx(f, "s1") == (["K"], [])
+    with pytest.raises(FileExistsError):
+        export_xlsx(a, f, "OTHER", replace=False)
