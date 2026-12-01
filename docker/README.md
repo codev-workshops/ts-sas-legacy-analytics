@@ -150,3 +150,35 @@ before the programs — the container equivalent of a DBA fixing a landing table
   have no seed data and are not exercised by `run-banking`.
 * OpenSAS reports any SAS statement it does not implement as `UNSUPPORTED:` in the log;
   `run-banking` treats that as a failure rather than an omission.
+
+## Extended run (insurance, profitability, hierarchy) — needs SAS 9.4
+
+`docker/sas/run_extended.sas` runs `claims_processing`, `policy_valuation`,
+`customer_profitability` and `Parent-Child-Index` on top of a completed banking
+run, and `docker/sas/export_golden_extended.sas` exports their outputs in the same
+`lib__member.csv` format. The insurance seed data is in `Data/csv/raw_ins` and
+`Data/csv/teradata_dw`; `Data/generate_insurance_seed_data.py` regenerates it
+deterministically, and `docker/sas/load_insurance_seed.sas` loads it.
+`env_overrides_extended.sas` (OVR-002) adds `CUSTOMER_ID` back to
+`CURATED.DAILY_TRANSACTIONS`, because PROC APPEND FORCE drops it and
+`customer_profitability` needs it.
+
+These drivers are **not** wired into the container. OpenSAS v0.6.5 cannot run
+these programs reliably:
+
+| Program | OpenSAS behaviour |
+|---|---|
+| `claims_processing` | `declare hash h(dataset: "RAW_INS.POLICIES(where=(...))")` → `hash dataset ... not found` |
+| `policy_valuation` | claims-experience merge returns missing `NUM_CLAIMS`/`OPEN_RESERVES`/`DENIED_CLAIMS` with no error; `PROC MEANS ... sum(X)=X` → duplicate column, and `n=` is applied to every statistic column |
+| `Parent-Child-Index` | `options ls=max`, `data x(index=(...))` and the `%seplist` macro header are rejected |
+
+Run them on a real SAS 9.4 server:
+
+```bash
+sas -autoexec Config/autoexec_local.sas -set SAS_REPO_ROOT "$PWD" -sysin docker/sas/run_extended.sas
+sas -autoexec Config/autoexec_local.sas -set SAS_REPO_ROOT "$PWD" -sysin docker/sas/export_golden_extended.sas
+```
+
+Until then, the PySpark migration (`migration/`) checks these programs against a
+reference implementation of the SAS logic. Those expected outputs are labelled
+`reference`, not SAS-generated.
