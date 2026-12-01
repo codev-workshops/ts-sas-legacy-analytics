@@ -21,16 +21,23 @@ def _checksum(df: pd.DataFrame) -> str:
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
+# Run-time columns (the wall clock of the SAS run) are left out of the sha256
+# so the checksum reproduces across harness runs (Phase 0 tester finding D1).
+VOLATILE_COLUMNS = {"LOAD_TIMESTAMP", "SCORE_TIMESTAMP"}
+
+
 def profile(path: Path) -> dict:
     df = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
     typed = pd.read_csv(path)
+    volatile = sorted(c for c in df.columns if c.upper() in VOLATILE_COLUMNS)
     return {
+        "volatile_columns": volatile,
         "file": path.name,
         "n_rows": len(df),
         "columns": list(df.columns),
         "dtypes": {c: str(t) for c, t in typed.dtypes.items()},
         "null_counts": {c: int(df[c].isna().sum()) for c in df.columns},
-        "sha256": _checksum(df),
+        "sha256": _checksum(df.drop(columns=volatile)),
     }
 
 

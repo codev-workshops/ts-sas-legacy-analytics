@@ -15,7 +15,8 @@
         "CONTROL": 0,
         "VALUE": 0
       },
-      "sha256": "d13d1e854f4bde33b1a428920a9ca8aa1a6be5adb9e2237ac65706b7ba25a148"
+      "sha256": "d13d1e854f4bde33b1a428920a9ca8aa1a6be5adb9e2237ac65706b7ba25a148",
+      "volatile_columns": []
     },
     "curated__daily_transactions": {
       "columns": [
@@ -56,7 +57,8 @@
         "TRANSACTION_ID": 0,
         "TRANSACTION_TYPE": 0
       },
-      "sha256": "5488862aa060ca228ddd1587df52d21365dbf3200482d1c59bf8622b339e5d53"
+      "sha256": "5488862aa060ca228ddd1587df52d21365dbf3200482d1c59bf8622b339e5d53",
+      "volatile_columns": []
     },
     "curated__risk_scores": {
       "columns": [
@@ -172,7 +174,10 @@
         "UTILIZATION_PCT": 115,
         "VANTAGE_SCORE": 0
       },
-      "sha256": "f67c2ef9e6af58457a3f4e12f1c764a0279e612722f30dd382913e585e874a76"
+      "sha256": "ebefa83e1fdc5c7d0b9b769ba78cbfdf805e7077ec18deddb5ba247400aa791b",
+      "volatile_columns": [
+        "SCORE_TIMESTAMP"
+      ]
     },
     "curated__txn_anomalies": {
       "columns": [
@@ -252,7 +257,38 @@
         "TRANSACTION_TYPE": 0,
         "Z_SCORE": 0
       },
-      "sha256": "fe9cd696fdb17354213564df1cba1428081ac0f4827a3de7ddc17bd7e0c26745"
+      "sha256": "fe9cd696fdb17354213564df1cba1428081ac0f4827a3de7ddc17bd7e0c26745",
+      "volatile_columns": []
+    },
+    "formats__probe": {
+      "columns": [
+        "FMTNAME",
+        "TYPE",
+        "CVAL",
+        "LABEL",
+        "VEC_ID",
+        "NVAL"
+      ],
+      "dtypes": {
+        "CVAL": "str",
+        "FMTNAME": "str",
+        "LABEL": "str",
+        "NVAL": "float64",
+        "TYPE": "str",
+        "VEC_ID": "int64"
+      },
+      "file": "formats__probe.csv",
+      "n_rows": 357,
+      "null_counts": {
+        "CVAL": 169,
+        "FMTNAME": 0,
+        "LABEL": 0,
+        "NVAL": 206,
+        "TYPE": 0,
+        "VEC_ID": 0
+      },
+      "sha256": "141c88397a713b62f7afc02e869a408b6ae09ad74a0a405988f1c576acc28878",
+      "volatile_columns": []
     },
     "reports__delinquency_aging": {
       "columns": [
@@ -284,7 +320,8 @@
         "TOTAL_BALANCE": 0,
         "TOTAL_PAST_DUE": 0
       },
-      "sha256": "5b8637db81f1319deb5433df3455262ddb2e3733448328819dbf6804bc1193c4"
+      "sha256": "5b8637db81f1319deb5433df3455262ddb2e3733448328819dbf6804bc1193c4",
+      "volatile_columns": []
     },
     "reports__llp_coverage": {
       "columns": [
@@ -319,7 +356,8 @@
         "REPORT_MONTH": 0,
         "TOTAL_ALLOWANCE": 0
       },
-      "sha256": "ac7b43d015e73b7f0ede30a736c1a93520487c899e669cb1c6accc170654ca0c"
+      "sha256": "ac7b43d015e73b7f0ede30a736c1a93520487c899e669cb1c6accc170654ca0c",
+      "volatile_columns": []
     },
     "reports__monthly_rwa": {
       "columns": [
@@ -351,7 +389,8 @@
         "RWA": 0,
         "TOTAL_EXPOSURE": 0
       },
-      "sha256": "983d902da06b9afcd034e0ca69ae3bc316effe360f185f4b43366dfd6f0d8f39"
+      "sha256": "983d902da06b9afcd034e0ca69ae3bc316effe360f185f4b43366dfd6f0d8f39",
+      "volatile_columns": []
     },
     "row_counts": {
       "columns": [
@@ -368,7 +407,8 @@
         "N_ROWS": 0,
         "TABLE_NAME": 0
       },
-      "sha256": "464da7328baca70cd114d1468528ff36b743648b9aff29749576fa88acf75f77"
+      "sha256": "464da7328baca70cd114d1468528ff36b743648b9aff29749576fa88acf75f77",
+      "volatile_columns": []
     },
     "stg_bank__acct_exceptions": {
       "columns": [
@@ -466,7 +506,10 @@
         "SSN_HASH": 0,
         "UTILIZATION_PCT": 18
       },
-      "sha256": "f2ce03074e2ad9248aa1b7679a61139e1da33fcbf901058640fcf0ed81f8f717"
+      "sha256": "95d55dd7bc47f4f7b85d2c6fe77573741f1cd7dcba2f6436aa05c3680b6ca31e",
+      "volatile_columns": [
+        "LOAD_TIMESTAMP"
+      ]
     },
     "stg_bank__cust_accounts_daily": {
       "columns": [
@@ -564,7 +607,10 @@
         "SSN_HASH": 0,
         "UTILIZATION_PCT": 345
       },
-      "sha256": "b32353347dd5736410b32b1eab76078a6f3e2e38798d62312e524e8a19499020"
+      "sha256": "43d3cb774a7d9fb2624410fa1319b27b50bc7a6073620449d2b084a12d5cb314",
+      "volatile_columns": [
+        "LOAD_TIMESTAMP"
+      ]
     }
   },
   "manifest": {
