@@ -4,6 +4,10 @@ Values are written unformatted (numbers stay numbers, SAS dates become Excel dat
 becomes an empty cell); the SAS display format of a column becomes the cell number format.
 Writing a sheet into an existing workbook replaces that sheet in place and keeps the others,
 so three calls with the same FILE= and different SHEET= build one three-sheet workbook.
+Sheet names match case-insensitively, as in Excel. Character values are always stored as text
+(never formulas or error cells); NaN/inf become empty cells (SAS missing); booleans become 1/0
+(SAS has no boolean type); text over Excel's 32,767-character cell limit raises instead of
+being cut.
 """
 from __future__ import annotations
 
@@ -32,18 +36,32 @@ def excel_number_format(sas_format: str | None) -> str | None:
     return {"DOLLAR": f'"$"#,##0{dec}', "COMMA": f"#,##0{dec}", "PERCENT": f"0{dec}%", None: f"0{dec}"}[m.group(1)]
 
 
+_MAX_CELL = 32767
+
+
+def _cell(v):
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, str) and len(v) > _MAX_CELL:
+        raise ValueError(f"text of {len(v)} characters exceeds the Excel cell limit of {_MAX_CELL}")
+    return v
+
+
 def _rows(data) -> tuple[list[str], list[list]]:
     if hasattr(data, "collect"):                                   # Spark DataFrame
-        return list(data.columns), [list(r) for r in data.collect()]
-    cols = [str(c) for c in data.columns]                          # pandas DataFrame
-    return cols, [[None if isinstance(v, float) and math.isnan(v) else v for v in r]
-                  for r in data.itertuples(index=False)]
+        cols, raw = list(data.columns), data.collect()
+    else:                                                          # pandas DataFrame
+        cols, raw = [str(c) for c in data.columns], data.itertuples(index=False)
+    return cols, [[_cell(v.item() if hasattr(v, "item") else v) for v in r] for r in raw]
 
 
 def export_xlsx(data, path: str | Path, sheet: str, replace: bool = True,
                 formats: dict[str, str] | None = None) -> int:
     """Write `data` to `sheet` of the workbook at `path`; returns the row count."""
-    if not sheet or len(sheet) > 31 or re.search(r"[\[\]:*?/\\]", sheet):
+    if (not sheet or len(sheet) > 31 or re.search(r"[\[\]:*?/\\]", sheet) or sheet[0] == "'"
+            or sheet[-1] == "'" or sheet.casefold() == "history"):
         raise ValueError(f"invalid Excel sheet name {sheet!r}")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,12 +84,13 @@ def export_xlsx(data, path: str | Path, sheet: str, replace: bool = True,
         wb = Workbook()
         ws = wb.active
         ws.title = sheet
-    ws.append(cols)
-    for r in rows:
+    # PROC EXPORT writes character values as text: stop openpyxl turning '=...' into formulas
+    # and '#N/A'-style strings into error cells
+    for i, r in enumerate([cols, *rows], 1):
         ws.append(r)
-        for cell in ws[ws.max_row]:
-            if isinstance(cell.value, str) and cell.value.startswith("="):
-                cell.data_type = "s"                               # PROC EXPORT writes text, never formulas
+        for j, v in enumerate(r, 1):
+            if isinstance(v, str):
+                ws.cell(i, j).data_type = "s"
     fmts = {c.upper(): excel_number_format(f) for c, f in (formats or {}).items()}
     for j, c in enumerate(cols, 1):
         nf = fmts.get(c.upper())

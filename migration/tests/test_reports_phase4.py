@@ -112,7 +112,28 @@ def test_export_xlsx_sheet_names_case_insensitive(spark, tmp_path):
 
 def test_export_xlsx_text_starting_with_equals_stays_text(spark, tmp_path):
     f = tmp_path / "F.xlsx"
-    export_xlsx(spark.createDataFrame([("=1+1",), ("=SUM(B2:B9)",), ("a=b",)], "K string"), f, "S")
+    vals = ["=1+1", "=SUM(B2:B9)", "a=b", "#N/A", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#NULL!"]
+    export_xlsx(spark.createDataFrame([(v,) for v in vals], "K string"), f, "S")
     ws = load_workbook(f)["S"]
-    assert [ws.cell(i, 1).data_type for i in (2, 3, 4)] == ["s", "s", "s"]
-    assert read_xlsx(f, "S")[1] == [["=1+1"], ["=SUM(B2:B9)"], ["a=b"]]
+    assert [ws.cell(i, 1).data_type for i in range(1, len(vals) + 2)] == ["s"] * (len(vals) + 1)
+    assert read_xlsx(f, "S")[1] == [[v] for v in vals]
+    import pandas as pd
+    assert pd.read_excel(f, sheet_name="S", keep_default_na=False)["K"].tolist() == vals
+
+
+def test_export_xlsx_value_types_and_limits(tmp_path):
+    import pandas as pd
+    f = tmp_path / "V.xlsx"
+    export_xlsx(pd.DataFrame({"B": [True, False], "X": [float("nan"), float("inf")]}), f, "S")
+    assert read_xlsx(f, "S")[1] == [[1, None], [0, None]]
+    with pytest.raises(ValueError):
+        export_xlsx(pd.DataFrame({"T": ["x" * 32768]}), f, "S")
+    for bad in ["'q'", "q'", "History", "HISTORY"]:
+        with pytest.raises(ValueError):
+            export_xlsx(pd.DataFrame({"T": ["x"]}), f, bad)
+
+
+def test_regulatory_export_imports_without_spark():
+    import subprocess
+    import sys
+    subprocess.run([sys.executable, "-c", "import migration.jobs.reports.regulatory_report_export"], check=True)
