@@ -196,3 +196,16 @@ docker compose -f docker/compose.yml run --rm -v /data/sas:/data/sas sas \
   sas -autoexec /opt/sas/custom/Config/autoexec_local.sas \
       -sysin /opt/sas/custom/docker/sas/export_format_probe.sas -log /data/sas/logs/format_probe.log
 ```
+
+## Macro probe (Phase 2 reference)
+
+`docker/sas/export_macro_probe.sas` runs, on fixed sample data, the SAS step each
+data-processing macro wraps (PROC TRANSPOSE, SQL count, PROC DATASETS, dictionary.columns,
+the `%IsNum` body). It writes `golden/macros__*.csv`. The macros themselves cannot run
+on OpenSAS (see `migration/docs/migration_decisions.md`).
+
+```bash
+docker compose -f docker/compose.yml run --rm -v /data/sas:/data/sas sas \
+  sas -autoexec /opt/sas/custom/Config/autoexec_local.sas \
+      -sysin /opt/sas/custom/docker/sas/export_macro_probe.sas -log /data/sas/logs/macro_probe.log
+```

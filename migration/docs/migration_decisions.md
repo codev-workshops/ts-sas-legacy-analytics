@@ -1,0 +1,75 @@
+# Migration decisions: SAS constructs redesigned, not translated
+
+This is the running register for the whole migration. Phase 2 covers `Macro/` and the SAS
+infrastructure around it. Later phases add their rows (ODS/PROC REPORT in Phase 4, the batch
+and Control-M chain in Phase 5).
+
+Legend:
+- **Ported**: a Python function in `migration/utils/` with SAS-equivalent behaviour, tested in `tests/test_macros.py`.
+- **Replaced**: the job is done by a platform feature; no Python equivalent of the macro exists.
+- **Dropped**: no data-processing meaning outside SAS.
+
+## Platform-level redesigns
+
+| SAS construct | Replacement | Why |
+|---|---|---|
+| Macro variables (`%let`, `&CURR_DT`, `%global`, `symput`) | `config.settings.Settings` fields and properties; job parameters are function arguments | Python scoping replaces global macro scope; no text substitution |
+| `%parmv` + `&parmerr` / `%goto quit` | `utils.macros.parmv` raises `ParmError` | Fail loud: SAS only logged the error and the caller had to check `&parmerr` |
+| `LIBNAME` / `WORK` library | Delta paths or Unity Catalog tables, JDBC sources (Phase 1); WORK = Spark temp views or plain DataFrames | |
+| `%lock` (LOCK statement with retry and timeout) | Delta ACID transactions with optimistic concurrency. Writers use `write_table` (an atomic overwrite) or `MERGE`. Concurrent-writer conflicts raise `ConcurrentModificationException` and are retried by the workflow task (Phase 5) | Delta readers always see a consistent snapshot, so the read/write exclusion `%lock` provided is built in |
+| `%sendmail` (SMTP from a metadata dataset) | `utils.alerting.send_alert`: SNS topic per distribution list, or a log sink locally. Job-failure notifications move to the workflow definition | Recipients are managed on the topic, not in code. Delivery failures raise `AlertError` |
+| `SYSERR`/`SYSCC` checks, `%abort`, `%goto` | Python exceptions; the workflow marks the task failed and stops downstream tasks | |
+| `%include` chains, `BatchJobs/*.sas`, `RunAll`, `batch_submit`, `stp_batch_submit`, `marker` files, Control-M | Databricks Workflow / Airflow DAG under `migration/workflows/` (Phase 5): dependencies, retries, restart-from-task | |
+| Stored processes (`stp_*`) | Databricks jobs with parameters, or a notebook / SQL dashboard for interactive requests | No STP server |
+| OS utilities (`x` commands, `dirlist`, `create_directory`, `delete_file`, `execpath`) | `pathlib`/`os`/`shutil` on the driver, `dbutils.fs` on Databricks | |
+| Identity lookups (`queryActiveDirectory`, `useridToEmail`) | Workspace identity / SCIM API, or a group-mail distribution list on the SNS topic | No LDAP binding in data jobs |
+| Credentials (`getpassword`, `&ora_pwd`) | Environment variables injected from a secret scope (`ORA_UID`/`ORA_PWD`, `TERA_UID`/`TERA_PWD`) | |
+| `options mprint mlogic symbolgen`, `%dump_mvars`, `%symget`, `optsave`/`optload`/`optval`, `handle`, `bench` | Python `logging`; Spark conf is set once in `config/spark.py` | Debug aids for the macro processor |
+| `logparse`, `log2pdf` | Structured logging, plus the workflow run's task status and logs | Parsing SAS logs to find errors is unnecessary when errors raise |
+| Statistical file exports (`export_spss`, `export_stata`) | `pyreadstat.write_sav` / `write_dta` on the driver (from `toPandas()`) when a consumer needs them; not part of the nightly jobs | None of the estate's programs call them |
+| `export_saphari`, `export_rldx` | Out of scope: target-system specific (Saphari / RLDX loaders over SQL Server) | Not called by the estate; would be a new integration |
+| `export_xlsx` / `export_csv` / `export_dlm` / `export_tab` / `export_dbms` / `export` | Phase 4: `df.write.csv`, pandas → openpyxl for XLSX | Called by `monthly_regulatory_reporting.sas` and `customer_profitability.sas` |
+
+## Macro/ inventory
+
+| Macro | Decision | Python / replacement |
+|---|---|---|
+| nobs | Ported | `macros.nobs(spark, settings, data, where=)`. A missing table raises `ParmError` (SAS `nobs_rc=-1`) |
+| empty, check_if_empty | Ported | `macros.empty` reads at most one row. `check_if_empty` is the same function |
+| kill | Ported | `macros.kill(lib=, save=, delete=, data=)`: WORK = temp views; lakehouse = Delta tables; read-only and JDBC libraries are left untouched, as SAS does |
+| transpose | Ported | `macros.transpose(by=, var=, id=, prefix=, name=, col=)` with PROC TRANSPOSE semantics |
+| parmv | Ported | `macros.parmv` (valid list, POSITIVE/NONNEGATIVE, `0 1` aliases, `_req`, `_words`, `_case`, `_def`, `_msg`) |
+| seplist | Ported | `macros.seplist`. It builds the `Lev1–LevN` column lists in Parent-Child-Index |
+| squote | Ported | `macros.squote` |
+| varlist, varlist2, varexist | Ported | `macros.varlist`, `macros.varexist` (`varlist2`'s filters are list comprehensions over `df.schema`) |
+| get_dups | Ported | `macros.get_dups(proc="MEANS" or "SQL")` |
+| IsNum, IsNumD | Ported | `macros.is_num(col)` returns a struct of the IsNum flags. `IsNumM` (macro-variable values) is plain Python: `float()` |
+| hash_define, hash_lookup | Ported | `macros.hash_lookup`: a broadcast join where the first row wins, like a hash object without MULTIDATA |
+| hash_split_dataset | Replaced | `df.write.partitionBy(...)`, or a filter per value |
+| create_format, fmtexist, fmtlist | Replaced (Phase 1) | `utils.formats.FormatCatalog.from_table(df)`, `catalog.formats`, the lookup tables |
+| compare | Replaced | `DataFrame.exceptAll` plus the tolerance diff in the Phase 3 test harness |
+| subset_data, attrib, CreateTableOrView | Replaced | `select`/`where`/`withColumnRenamed`; Delta tables or views via `spark.sql` |
+| get_data_attr, get_lib_attr, guess_pk | Replaced | `df.schema`, `df.count()`, `DESCRIBE DETAIL`; `get_dups` on candidate keys |
+| age, date_impute, create_datetime_range, time_interval, sql_datetime | Replaced | `months_between`/`datediff`, `make_date`/`coalesce`, `sequence()`; port on demand (no estate program calls them) |
+| count_words, dedup_string, dedup_mstring, splitvar, justify, align_decimals, max_decimals, format_text | Replaced | Spark string functions (`split`, `array_distinct`, `lpad`/`rpad`, `format_number`) |
+| get_permutations, randlist | Replaced | `crossJoin`, `itertools`; `rand(seed)` |
+| loop, loop_control, execute_macro, get_parameters | Replaced | Python `for` loops, function calls, and `Settings` / job parameters |
+| excel2sas | Replaced | `pandas.read_excel` → `spark.createDataFrame` |
+| libname_sqlsvr, libname_attr_sqlsvr, realloc_concat_libs | Replaced | JDBC `Library` entries in `config/settings.py` |
+| pagexofy, txt2pdf, txt2rtf, reduce_pixel | Replaced (Phase 4) | Report rendering (openpyxl / PDF) |
+| lock | Not ported | Delta ACID (see above) |
+| logparse, log2pdf, dump_mvars, symget, optsave, optload, optval, handle, bench | Not ported | Logging and Spark conf |
+| stp_batch_submit, stp_seplist, stp_session, batch_submit, RunAll, RunAll_ControlTable, marker | Not ported | Workflow orchestration (Phase 5). `stp_seplist` corresponds to a list-typed job parameter |
+| dirlist, create_directory, delete_file, execpath | Not ported | `pathlib` / `os` / `dbutils.fs` |
+| queryActiveDirectory, useridToEmail, getpassword | Not ported | Identity API, distribution-list topics, secret scopes |
+| export_spss, export_stata, export_saphari, export_rldx | Not ported | `pyreadstat` on the driver when needed; Saphari/RLDX are out of scope |
+| export, export_csv, export_dlm, export_tab, export_dbms, export_sas, export_xlsx | Phase 4 | `df.write`, openpyxl |
+| sendmail | Replaced | `utils.alerting.send_alert` |
+| @TEMPLATE | Dropped | Header template |
+
+## Behavioural notes
+
+- **Reference data.** The macros themselves do not run on OpenSAS: every macro calls `%parmv`, whose `%if (&_val = 0 1)` OpenSAS rejects. So `docker/sas/export_macro_probe.sas` runs the SAS step each macro wraps on fixed sample data, and the tests compare against those outputs (`golden/macros__*.csv`). `parmv`, `seplist` and `squote` have no data-step equivalent. Their tests are derived from the macro source: same accepted values, same error text.
+- **OpenSAS divergence.** `PROC DATASETS ... SAVE` deletes nothing in OpenSAS (it does not error). SAS 9.4 deletes every other member, which is what `%kill(save=)` relies on. The port follows SAS 9.4, and `tests/test_macros.py::test_kill_work` asserts it.
+- **`transpose`.** All-numeric VAR lists come out as double. A mix of character and numeric becomes string, as PROC TRANSPOSE converts to character. `COLn` follows input order within each BY group, as PROC TRANSPOSE does. The input must therefore be in the order SAS would have read it, which the jobs make explicit with an `orderBy` before the call.
+- **`hash_lookup`.** "First row wins" uses the lookup DataFrame's current order. Jobs that depend on it sort the lookup first.
