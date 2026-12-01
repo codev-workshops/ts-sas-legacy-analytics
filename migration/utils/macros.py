@@ -259,7 +259,7 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
         if isinstance(t, T.DateType):
             return F.datediff(c, F.lit("1960-01-01").cast("date")).cast("double")
         if isinstance(t, T.TimestampType):
-            return (F.unix_timestamp(c) + F.lit(_SAS_EPOCH_OFFSET)).cast("double")
+            return c.cast("double") + F.lit(float(_SAS_EPOCH_OFFSET))  # keeps fractional seconds
         return c.cast("double")
 
     seq = "__seq"

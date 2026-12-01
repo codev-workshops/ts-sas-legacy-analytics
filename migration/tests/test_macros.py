@@ -334,3 +334,12 @@ def test_transpose_date_and_timestamp_vars(spark):
     assert mixed == {"d": "31JAN2024", "t": "31JAN2024:10:20:30", "c": "c"}
     with pytest.raises(ParmError, match="Unsupported VAR type"):
         M.transpose(spark.createDataFrame([("A", True)], "g string, b boolean"), by="g", var="b")
+
+
+def test_transpose_timestamp_keeps_fractional_seconds(spark):
+    import datetime as dt
+    vals = [dt.datetime(2024, 1, 31, 10, 20, 30, 500000), dt.datetime(1955, 3, 15, 23, 59, 59, 250000),
+            dt.datetime(1969, 12, 31, 23, 59, 59, 999000)]
+    df = spark.createDataFrame([("A", t) for t in vals], "g string, t timestamp")
+    got = M.transpose(df, by="g", var="t").first()
+    assert [got["COL1"], got["COL2"], got["COL3"]] == pytest.approx([2022315630.5, -151372800.75, 315619199.999])
