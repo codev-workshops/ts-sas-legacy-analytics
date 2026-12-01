@@ -96,10 +96,35 @@ Legend:
 | `CLASS` without `MISSING`, formatted CLASS variables | PROC MEANS in policy_valuation (`$POLTYPE.`), credit_risk_scoring and load_customer_accounts (`$ACCTTYPE.`, `$REGION.`) | `utils.summary.class_groupby`: drop missing class rows, group on the formatted value (unmapped codes share the OTHER label `Unknown`), output the smallest raw code of each group | SAS groups CLASS by formatted value and drops missing; Spark would emit one row per raw code and a null group. Which raw value SAS stores for a multi-code group is not verified on SAS 9.4 (OpenSAS PROC MEANS is unreliable); the smallest is used for determinism |
 | Orphan parent in `SET KEY=` walk | `Parent-Child-Index` | `HierarchyError` | SAS loops forever (failed KEY= keeps `parent`); fail loud instead |
 | `hier $200` | `Parent-Child-Index` | no truncation (string column) | SAS silently truncates paths over 200 chars; estate depth is 5 |
-| `%export_xlsx` in monthly reporting | `monthly_regulatory_reporting` | deferred to Phase 4 (`jobs/reports`) | Exports are Phase 4 scope |
+| `%export_xlsx` in monthly reporting | `monthly_regulatory_reporting` | `jobs/reports/regulatory_report_export` (Phase 4) | Exports are Phase 4 scope |
 | `%goto ABORT` on missing feed | daily txn, claims | `FeedMissing` exception (workflow task failure, Phase 5) | |
 
 ### Golden exceptions
 
 - **GX-001** `REPORTS.LLP_COVERAGE.NPL_COVERAGE_PCT`: OpenSAS returns 0 when `calculated NPL_BALANCE` (a group summary) is used inside a CASE in a grouped query; `docker/sas/probe_calculated_aggregate.sas` reproduces it. SAS 9.4 resolves CALCULATED to the summary value, so the port computes `TOTAL_ALLOWANCE / NPL_BALANCE * 100` (CC 211.32, MTG 72.15 instead of 0). The harness checks that column against that formula applied to golden's own columns.
 - **Insurance and Parent-Child-Index** have no SAS golden (OpenSAS cannot run them faithfully, see Phase 0). Expected outputs come from `migration/tests/reference/build_reference.py`, an independent plain-Python reimplementation, written to `/data/sas/golden/reference/` and labelled NOT SAS-generated.
+
+## Phase 4 — reports and exports
+
+| SAS construct | Where | PySpark redesign | Why |
+|---|---|---|---|
+| `%export_xlsx(data=, file=, sheet=)` → `PROC EXPORT DBMS=XLSX` | `monthly_regulatory_reporting` (3 sheets, one file), `customer_profitability` (`By_Segment`) | `utils.export.export_xlsx`: openpyxl on the driver; writing a sheet into an existing workbook replaces that sheet in place and keeps the rest; atomic save | Report tables are small; no Spark XLSX writer needed |
+| SAS display formats (`dollar20.2`, `8.2`, `percent8.4`, `date9.`) | report tables | values written unformatted; the format becomes the Excel cell number format (`excel_number_format`). Delta keeps no display formats, so each job holds its SAS format map | PROC EXPORT XLSX writes values, not formatted text; the harness's SAS export CSVs hold the same raw values |
+| PROC SQL `order by` row order | export sheets | explicit `orderBy` of the SAS ORDER BY keys before export | Delta has no physical row order |
+| `PROC REPORT` / `TABULATE` / ODS | none in `Programs/` | report tables (Delta) + XLSX; dashboards can read the Delta tables | The estate has no PROC REPORT/TABULATE/ODS calls in its programs |
+| `CUSTOMER_ID` on `CURATED.DAILY_TRANSACTIONS` | `customer_profitability` Step 2 | `with_customer_id`: null-safe left join to `ORA_DW.CUST_ACCOUNTS` when the column is absent (OVR-002) | PROC APPEND FORCE drops it (estate defect EX-003); the SAS harness applies the same derivation |
+| `%nobs` in the completion `%put` | `customer_profitability` | `count()` logged | |
+| PROC MEANS CLASS `CUSTOMER_SEGMENT`, `BRANCH_ID REGION_CODE` | `customer_profitability` | `class_groupby` on the raw values, missing classes dropped | The PROC SQL `max()` columns carry no format in the port; all estate codes are mapped and distinct in `$CUSTSEG.`/`$REGION.`, so formatted and raw grouping give the same groups |
+| `mean(NET_PROFIT)=AVG_PROFIT_PER_CUSTOMER` | segment summary | `avg`, written with the `dollar18.2` cell format like the other sums | |
+
+### Estate defects carried into the port
+
+- **EX-002** The production `%export_xlsx` (`Macro/export_xlsx.sas`) declares only `DATA= PATH= REPLACE= LABEL=`, but every estate call passes `file=` and `sheet=`. SAS 9.4 rejects those calls ("keyword parameter FILE was not defined") and writes nothing; the container shim accepts them and writes `<file>_<sheet>.csv`. The port implements the evident intent: one workbook per FILE= with one sheet per call.
+- **EX-003** `customer_profitability` Step 2 groups `CURATED.DAILY_TRANSACTIONS` by `CUSTOMER_ID`, a column PROC APPEND FORCE drops (see `docker/sas/env_overrides_extended.sas`, OVR-002). The port derives it the same way as the harness.
+
+### Golden exceptions
+
+- **GX-002** `REG_REPORT_yyyymm.xlsx[Delinquency]` row order: in a grouped query OpenSAS ignores `order by ..., case when calculated DELINQ_BUCKET = ... end` and leaves the buckets in text order (`1-29, 30-59, Current`); without GROUP BY it sorts correctly (`docker/sas/probe_calculated_orderby.sas`). The port follows SAS 9.4 (`Current, 1-29, ...`); `run_phase4` re-sorts the golden rows that way and compares every value unchanged. `REPORTS.DELINQUENCY_AGING` was keyed in Phase 3, so its values were unaffected.
+- **GX-001** also applies to the `LLP_Coverage` sheet.
+- **customer_profitability** has no SAS golden: OpenSAS collapses Step 1's GROUP BY to one row and PROC MEANS fails with a duplicate column. Expected outputs come from `build_reference.profitability()` (plain Python over the SAS golden banking tables), labelled not SAS-generated.
+- **Export golden**: `/data/sas/golden/exports/` holds the SAS harness's own export files (shim CSV per sheet), recorded by `python -m migration.scripts.golden_exports` with SHA-256s.

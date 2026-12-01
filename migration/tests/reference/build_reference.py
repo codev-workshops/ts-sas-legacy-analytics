@@ -1,5 +1,5 @@
 """Independent expected outputs for the programs OpenSAS cannot run faithfully
-(insurance, Parent-Child-Index). NOT SAS-generated: plain-Python, row-at-a-time
+(insurance, Parent-Child-Index, customer_profitability). NOT SAS-generated: plain-Python, row-at-a-time
 re-implementations of the SAS DATA step / PROC SQL semantics, written without
 Spark so they share no code with migration/jobs. Output: /data/sas/golden/reference/.
 
@@ -295,8 +295,111 @@ def pci():
     return res
 
 
+GOLDEN = Path("/data/sas/golden")
+LEND = {"MTG", "AUTO", "PERS", "CC", "LOC", "HELC"}
+DEPO = {"CHK", "SAV", "MMA", "CD", "IRA"}
+
+
+def _golden(name):
+    with open(GOLDEN / f"{name}.csv", newline="") as f:
+        return [{k: (v.strip() or None) for k, v in r.items()} for r in csv.DictReader(f)]
+
+
+def _f(v): return None if v in (None, "", ".") else float(v)
+
+
+def _key(k): return (k is not None, k or "")
+
+
+def profitability():
+    """Programs/Reports/customer_profitability.sas for report month 202401, from the SAS golden
+    banking outputs plus the OVR-002 CUSTOMER_ID derivation from ORA_DW.CUST_ACCOUNTS."""
+    me, ms = (RUN - EPOCH).days, (date(RUN.year, RUN.month, 1) - EPOCH).days
+    ii = defaultdict(list)
+    for r in _golden("stg_bank__cust_accounts_daily"):
+        if _f(r["SNAPSHOT_DATE"]) == me:
+            ii[r["CUSTOMER_ID"]].append(r)
+    cust = defaultdict(list)
+    with open(CSV / "oracle_dw" / "CUST_ACCOUNTS.csv", newline="") as f:
+        for r in csv.DictReader(f):
+            cust[r["ACCOUNT_ID"].strip() or None].append(r["CUSTOMER_ID"].strip() or None)
+    fee = defaultdict(list)
+    for t in _golden("curated__daily_transactions"):
+        d = _f(t["TRANSACTION_DATE"])
+        if d is not None and ms <= d <= me:
+            for c in cust.get(t["ACCOUNT_ID"], [None]):           # left join
+                fee[c].append(t)
+    scores = _golden("curated__risk_scores")
+    dates = [_f(r["SCORE_DATE"]) for r in scores if _f(r["SCORE_DATE"]) is not None and _f(r["SCORE_DATE"]) <= me]
+    mx = max(dates) if dates else None
+    el = defaultdict(list)
+    for r in scores:
+        if _f(r["SCORE_DATE"]) == mx:
+            el[r["CUSTOMER_ID"]].append(_f(r["EXPECTED_LOSS"]))
+
+    def inc(r, types):
+        if r["ACCOUNT_TYPE"] not in types:
+            return 0.0
+        v = mul(_f(r["CURRENT_BALANCE"]), _f(r["INTEREST_RATE"]))
+        return None if v is None else v / 12
+
+    out = []
+    for c in sorted(ii, key=_key):
+        rs = ii[c]
+        o = {"CUSTOMER_ID": c,
+             **{k: smax(*[r[k] for r in rs]) for k in ("CUSTOMER_SEGMENT", "REGION_CODE", "BRANCH_ID")},
+             "LENDING_INCOME": ssum([inc(r, LEND) for r in rs]), "DEPOSIT_COST": ssum([inc(r, DEPO) for r in rs]),
+             "NUM_ACCOUNTS": float(len({r["ACCOUNT_ID"] for r in rs if r["ACCOUNT_ID"]})),
+             "TOTAL_RELATIONSHIP": ssum([_f(r["CURRENT_BALANCE"]) for r in rs])}
+        o["NET_INTEREST_INCOME"] = (None if o["LENDING_INCOME"] is None or o["DEPOSIT_COST"] is None
+                                    else o["LENDING_INCOME"] - o["DEPOSIT_COST"])
+        if c in fee:
+            ts = fee[c]
+            amt = lambda t, typ: (0.0 if t["TRANSACTION_TYPE"] != typ else
+                                  None if _f(t["TRANSACTION_AMOUNT"]) is None else abs(_f(t["TRANSACTION_AMOUNT"])))
+            o.update(FEE_INCOME=ssum([amt(t, "FEE") for t in ts]), INT_CREDITED=ssum([amt(t, "INT") for t in ts]),
+                     TXN_VOLUME=float(len(ts)))
+        o["TOTAL_ECL"] = ssum(el[c]) if c in el else None
+        o["OPERATING_COST"] = o["NUM_ACCOUNTS"] * 15
+        o["TOTAL_REVENUE"] = ssum([o["NET_INTEREST_INCOME"], o.get("FEE_INCOME"), 0.0])
+        o["NET_PROFIT"] = o["TOTAL_REVENUE"] - o["OPERATING_COST"] - (o["TOTAL_ECL"] or 0.0)
+        o["ROA"] = o["NET_PROFIT"] * 12 / o["TOTAL_RELATIONSHIP"] if gt(o["TOTAL_RELATIONSHIP"], 0) else None
+        npf = o["NET_PROFIT"]
+        o["PROFIT_TIER"] = ("Highly Profitable" if ge(npf, 500) else "Profitable" if ge(npf, 100) else
+                            "Marginal" if ge(npf, 0) else "Unprofitable")
+        o["REPORT_MONTH"] = RUN.strftime("%Y%m")
+        out.append(o)
+    cols = ["CUSTOMER_ID", "CUSTOMER_SEGMENT", "REGION_CODE", "BRANCH_ID", "LENDING_INCOME", "DEPOSIT_COST",
+            "NET_INTEREST_INCOME", "NUM_ACCOUNTS", "TOTAL_RELATIONSHIP", "FEE_INCOME", "INT_CREDITED", "TXN_VOLUME",
+            "TOTAL_ECL", "OPERATING_COST", "TOTAL_REVENUE", "NET_PROFIT", "ROA", "PROFIT_TIER", "REPORT_MONTH"]
+    res = {"reports__customer_pnl": write("reports__customer_pnl", cols, out)}
+
+    def means(classes, var, extra):
+        g = defaultdict(list)
+        for o in out:
+            if all(o[c] for c in classes):                          # CLASS without MISSING
+                g[tuple(o[c] for c in classes)].append(o)
+        rows = []
+        for k in sorted(g):
+            rs = g[k]
+            row = dict(zip(classes, k), N_CUSTOMERS=float(sum(1 for r in rs if r[var[0]] is not None)))
+            row.update({v: ssum([r[v] for r in rs]) for v in var})
+            if extra:
+                xs = [r["NET_PROFIT"] for r in rs if r["NET_PROFIT"] is not None]
+                row["AVG_PROFIT_PER_CUSTOMER"] = sum(xs) / len(xs) if xs else None
+            rows.append(row)
+        return classes + ["N_CUSTOMERS"] + var + (["AVG_PROFIT_PER_CUSTOMER"] if extra else []), rows
+
+    c, r = means(["CUSTOMER_SEGMENT"], ["TOTAL_REVENUE", "OPERATING_COST", "TOTAL_ECL", "NET_PROFIT",
+                                         "TOTAL_RELATIONSHIP"], True)
+    res["reports__segment_profitability"] = write("reports__segment_profitability", c, r)
+    c, r = means(["BRANCH_ID", "REGION_CODE"], ["TOTAL_REVENUE", "OPERATING_COST", "TOTAL_ECL", "NET_PROFIT"], False)
+    res["reports__branch_profitability"] = write("reports__branch_profitability", c, r)
+    return res
+
+
 def main():
-    counts = {**claims(), **valuation(), **pci()}
+    counts = {**claims(), **valuation(), **pci(), **profitability()}
     (OUT / "manifest.json").write_text(json.dumps(
         {"generated_by": "migration/tests/reference/build_reference.py (independent Python reference, NOT SAS)",
          "business_date": RUN.isoformat(), "row_counts": counts}, indent=2))
