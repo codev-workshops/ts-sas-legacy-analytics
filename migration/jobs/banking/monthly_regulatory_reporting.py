@@ -13,6 +13,7 @@ from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
 from migration.utils.macros import parmv
+from migration.utils.sasdates import sql_join
 
 LOAN_TYPES = ["MTG", "AUTO", "PERS", "CC", "LOC", "HELC"]
 BUCKETS = ["Current", "1-29", "30-59", "60-89", "90-119", "120-179", "180+"]
@@ -29,7 +30,7 @@ def _snapshot(spark, settings, report_month: str, loans_how: str = "left") -> Da
         F.col("SNAPSHOT_DATE") == F.lit(month_end(report_month)))
     l = read_table(spark, settings, "ORA_DW.LOAN_DETAILS").select(
         "ACCOUNT_ID", "LTV", "DAYS_PAST_DUE", "PAST_DUE_AMOUNT", "ALLOWANCE_AMT")
-    return a.join(F.broadcast(l), "ACCOUNT_ID", loans_how)
+    return sql_join(a, l, "ACCOUNT_ID", loans_how)
 
 
 def risk_weight():

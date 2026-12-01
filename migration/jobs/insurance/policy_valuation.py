@@ -11,7 +11,8 @@ from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
 from migration.utils.macros import parmv
-from migration.utils.sasdates import class_nonmissing, ge, intck_month, intnx_month, le, year_begin
+from migration.utils.summary import class_groupby
+from migration.utils.sasdates import ge, intck_month, intnx_month, le, year_begin
 
 POLICY_COLS = ["POLICY_ID", "CUSTOMER_ID", "POLICY_TYPE", "EFFECTIVE_DATE", "EXPIRATION_DATE", "ANNUAL_PREMIUM",
                "SUM_INSURED", "DEDUCTIBLE", "RISK_CATEGORY", "UNDERWRITING_CLASS", "AGENT_ID", "BRANCH_CODE"]
@@ -74,12 +75,13 @@ def valuation(inf: DataFrame, ce: DataFrame, pc: DataFrame, val: date) -> DataFr
 
 
 def loss_ratio_summary(pv: DataFrame) -> DataFrame:
-    """PROC MEANS NWAY class POLICY_TYPE; n= names the first VAR (YTD_EARNED_PREMIUM)."""
-    s = class_nonmissing(pv, "POLICY_TYPE").groupBy("POLICY_TYPE").agg(
+    """PROC MEANS NWAY class POLICY_TYPE (formatted $POLTYPE., OTHER='Unknown'); n= names
+    the first VAR (YTD_EARNED_PREMIUM)."""
+    s = class_groupby(pv, {"POLICY_TYPE": "POLTYPE"}, [
         F.count("YTD_EARNED_PREMIUM").cast("double").alias("N_POLICIES"),
         F.sum("YTD_EARNED_PREMIUM").alias("TOTAL_EARNED"), F.sum("TOTAL_INCURRED").alias("TOTAL_INCURRED"),
         F.sum("TOTAL_PAID").alias("TOTAL_PAID"), F.sum("TOTAL_RESERVE").alias("TOTAL_RESERVES"),
-        F.sum("IBNR_ESTIMATE").alias("TOTAL_IBNR"))
+        F.sum("IBNR_ESTIMATE").alias("TOTAL_IBNR")])
     lr = F.when(F.col("TOTAL_EARNED") > 0, F.col("TOTAL_INCURRED") / F.col("TOTAL_EARNED"))
     return (s.withColumn("AGG_LOSS_RATIO", lr).withColumn("AGG_COMBINED_RATIO", F.col("AGG_LOSS_RATIO") + 0.30)
             .orderBy("POLICY_TYPE"))

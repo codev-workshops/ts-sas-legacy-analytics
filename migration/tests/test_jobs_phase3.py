@@ -203,3 +203,43 @@ def test_bureau_latest_missing_score_date_matches(spark):
 def test_hierarchy_orphan_parent_raises(spark):
     with pytest.raises(P.HierarchyError, match="not in source"):
         P.ancestry(P.source_df(spark, [("A", None, 1), ("B", "Z", 1)])).collect()
+
+
+# --- Phase 3 gate attempt 2: D3 null-safe SQL joins, D4 formatted CLASS grouping ----------------
+
+def test_sql_join_matches_missing_keys(spark):
+    from migration.utils.sasdates import sql_join
+    a = spark.createDataFrame([("A1", 1.0), (None, 2.0)], "ACCOUNT_ID string, X double")
+    b = spark.createDataFrame([("A1", 10.0), (None, 20.0)], "ACCOUNT_ID string, Y double")
+    assert sorted((r.ACCOUNT_ID or "", r.Y) for r in sql_join(a, b, "ACCOUNT_ID", "left").collect()) == \
+        [("", 20.0), ("A1", 10.0)]
+
+
+def test_migration_matrix_null_account_id(spark):
+    from migration.jobs.banking import credit_risk_scoring as R
+    s = spark.createDataFrame([(None, 3.0, 0.1, 5.0)], "ACCOUNT_ID string, NEW_RISK_RATING double, PD double, "
+                                                        "EXPECTED_LOSS double")
+    a = spark.createDataFrame([(None, 2.0, date(2024, 1, 31))], "ACCOUNT_ID string, RISK_RATING double, "
+                                                                 "SNAPSHOT_DATE date")
+    assert [r.MIGRATION_DIRECTION for r in R.migration_matrix(s, a, date(2024, 1, 31)).collect()] == ["DOWNGRADE"]
+
+
+def test_loss_ratio_summary_groups_formatted_policy_type(spark):
+    from migration.jobs.insurance import policy_valuation as V
+    pv = spark.createDataFrame(
+        [("TRVL", 100.0, 10.0), ("PET", 50.0, 5.0), ("AUTO", 10.0, 1.0), ("", 1.0, 1.0)],
+        "POLICY_TYPE string, YTD_EARNED_PREMIUM double, TOTAL_INCURRED double")
+    for c in ["TOTAL_PAID", "TOTAL_RESERVE", "IBNR_ESTIMATE"]:
+        pv = pv.withColumn(c, F.lit(0.0))
+    got = [(r.POLICY_TYPE, r.N_POLICIES, r.TOTAL_EARNED) for r in V.loss_ratio_summary(pv).collect()]
+    assert got == [("AUTO", 1.0, 10.0), ("PET", 2.0, 150.0)]   # PET+TRVL -> $POLTYPE. 'Unknown'
+
+
+def test_risk_summary_groups_formatted_account_type(spark):
+    from migration.jobs.banking import credit_risk_scoring as R
+    sc = spark.createDataFrame([("ZZ1", 1.0, 0.1, 0.5, 10.0, 1.0), ("ZZ2", 1.0, 0.3, 0.5, 10.0, 1.0),
+                                ("CC", 1.0, 0.2, 0.5, 10.0, 1.0)],
+                               "ACCOUNT_TYPE string, NEW_RISK_RATING double, PD double, LGD double, EAD double, "
+                               "EXPECTED_LOSS double")
+    got = [(r.ACCOUNT_TYPE, r.N_ACCOUNTS, round(r.AVG_PD, 6)) for r in R.risk_summary(sc).collect()]
+    assert got == [("CC", 1.0, 0.2), ("ZZ1", 2.0, 0.2)]

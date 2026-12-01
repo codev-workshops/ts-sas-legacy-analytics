@@ -9,6 +9,24 @@ from pyspark.sql import functions as F
 _STATS = {"sum": F.sum, "mean": F.avg, "n": F.count, "min": F.min, "max": F.max, "std": F.stddev_samp}
 
 
+def class_groupby(df: DataFrame, classes: dict, aggs: list, catalog=None) -> DataFrame:
+    """PROC MEANS/SUMMARY NWAY with formatted CLASS variables: rows with a missing class
+    value are dropped, groups are formed on put(value, fmt.) (so unmapped codes fall into
+    the format's OTHER label together), and each output row carries the smallest raw
+    value of its group, ordered by that raw value. classes = {column: format name or None}."""
+    from migration.utils.formats import FormatCatalog
+    from migration.utils.sasdates import class_nonmissing
+    cat = catalog or FormatCatalog.from_csv()
+    df = class_nonmissing(df, *classes)
+    keys = []
+    for c, fmt in classes.items():
+        k = f"__g_{c}"
+        df = df.withColumn(k, cat.column(c, fmt) if fmt else F.col(c))
+        keys.append(k)
+    out = df.groupBy(*keys).agg(*[F.min(c).alias(c) for c in classes], *aggs)
+    return out.drop(*keys).orderBy(*classes)
+
+
 def proc_summary(df: DataFrame, classes: Sequence[str], var: Sequence[str], stat: str = "sum",
                  types: Sequence[Sequence[str]] | None = None, nway: bool = False) -> DataFrame:
     """OUTPUT OUT= <stat>= : one block per TYPES combination, with _TYPE_ (class-bit

@@ -192,14 +192,22 @@ def valuation():
                      "OPEN_RESERVES", "DENIED_CLAIMS", "COLLECTED_PREMIUM", "RETURNED_PREMIUM",
                      "LAST_PAYMENT_DATE", "LATE_PAYMENTS", "LOSS_RATIO", "COMBINED_RATIO", "PREMIUM_ADEQUATE",
                      "IBNR_ESTIMATE", "TOTAL_RESERVE", "VALUATION_DATE"])
+    fmt, other = {}, None
+    with open(REPO / "migration" / "lookups" / "sas_formats.csv", newline="") as f:
+        for row in csv.reader(f):
+            if row[1] == "POLTYPE":
+                if row[7] == "O":
+                    other = row[8]
+                else:
+                    fmt[row[3].strip()] = row[8]
     lob = defaultdict(list)
     for r in out:
         if r["POLICY_TYPE"]:                       # CLASS without MISSING drops blank class
-            lob[r["POLICY_TYPE"]].append(r)
+            lob[fmt.get(r["POLICY_TYPE"].strip(), other)].append(r)   # groups on the formatted value
     summ = []
-    for t in sorted(lob):
+    for t in sorted(lob, key=lambda k: min(r["POLICY_TYPE"] for r in lob[k])):
         rs = lob[t]
-        s = {"POLICY_TYPE": t, "N_POLICIES": float(sum(r["YTD_EARNED_PREMIUM"] is not None for r in rs)),
+        s = {"POLICY_TYPE": min(r["POLICY_TYPE"] for r in rs), "N_POLICIES": float(sum(r["YTD_EARNED_PREMIUM"] is not None for r in rs)),
              "TOTAL_EARNED": ssum(r["YTD_EARNED_PREMIUM"] for r in rs),
              "TOTAL_INCURRED": ssum(r.get("TOTAL_INCURRED") for r in rs),
              "TOTAL_PAID": ssum(r.get("TOTAL_PAID") for r in rs),

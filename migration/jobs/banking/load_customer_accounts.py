@@ -15,6 +15,7 @@ from migration.config.sources import read_table, write_table
 from migration.utils.alerting import send_alert
 from migration.utils.macros import ParmError, parmv
 from migration.utils.sasdates import le, lt
+from migration.utils.summary import class_groupby
 
 log = logging.getLogger(__name__)
 
@@ -111,13 +112,12 @@ def run(spark: SparkSession, settings, run_date: date | None = None, region: str
 
 
 def summary(spark: SparkSession, settings) -> DataFrame:
-    """Step 4 PROC MEANS NWAY: class ACCOUNT_TYPE REGION_CODE."""
+    """Step 4 PROC MEANS NWAY: class ACCOUNT_TYPE ($ACCTTYPE.) REGION_CODE ($REGION.)."""
     s = read_table(spark, settings, "STG_BANK.CUST_ACCOUNTS_DAILY")
-    return (s.groupBy("ACCOUNT_TYPE", "REGION_CODE")
-            .agg(F.count("CURRENT_BALANCE").alias("N_ACCOUNTS"), F.sum("CURRENT_BALANCE").alias("TOTAL_BALANCE"),
-                 F.avg("CURRENT_BALANCE").alias("AVG_BALANCE"), F.avg("UTILIZATION_PCT").alias("AVG_UTILIZATION"),
-                 F.avg("ACCT_AGE_MONTHS").alias("AVG_AGE_MONTHS"))
-            .orderBy("ACCOUNT_TYPE", "REGION_CODE"))
+    return class_groupby(s, {"ACCOUNT_TYPE": "ACCTTYPE", "REGION_CODE": "REGION"}, [
+        F.count("CURRENT_BALANCE").cast("double").alias("N_ACCOUNTS"), F.sum("CURRENT_BALANCE").alias("TOTAL_BALANCE"),
+        F.avg("CURRENT_BALANCE").alias("AVG_BALANCE"), F.avg("UTILIZATION_PCT").alias("AVG_UTILIZATION"),
+        F.avg("ACCT_AGE_MONTHS").alias("AVG_AGE_MONTHS")])
 
 
 __all__ = ["run", "summary", "ParmError"]

@@ -47,6 +47,19 @@ def ge(x, y) -> Column:
     return F.when(x.isNull(), y.isNull()).when(y.isNull(), F.lit(True)).otherwise(x >= y)
 
 
+def sql_join(left, right, keys, how: str = "inner", broadcast: bool = True):
+    """PROC SQL `on l.K = r.K` / MERGE BY: missing keys match each other (SAS `. = .`).
+    Keeps the left key columns; the right ones are dropped."""
+    keys = [keys] if isinstance(keys, str) else list(keys)
+    r = right.select(*[F.col(c).alias(f"__r_{c}") if c in keys else F.col(c) for c in right.columns])
+    r = F.broadcast(r) if broadcast else r
+    cond = None
+    for k in keys:
+        c = F.col(k).eqNullSafe(F.col(f"__r_{k}"))
+        cond = c if cond is None else cond & c
+    return left.join(r, cond, how).drop(*[f"__r_{k}" for k in keys])
+
+
 def class_nonmissing(df, *cols):
     """PROC MEANS/SUMMARY CLASS without MISSING drops rows with a missing class value
     (null, or blank for character)."""

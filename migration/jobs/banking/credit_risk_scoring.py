@@ -12,7 +12,8 @@ from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
 from migration.utils.delta_io import proc_append
-from migration.utils.sasdates import class_nonmissing, le, lt
+from migration.utils.sasdates import le, lt, sql_join
+from migration.utils.summary import class_groupby
 
 MODEL_ID = "CRM-2023-Q4-v2"
 SCORED_TYPES = ["MTG", "AUTO", "PERS", "CC", "LOC", "HELC"]
@@ -63,8 +64,7 @@ def score_input(spark: SparkSession, settings, score_date: date) -> DataFrame:
     p = read_table(spark, settings, "ORA_DW.PAYMENT_HISTORY").select("ACCOUNT_ID", *PAYMENT)
     c = read_table(spark, settings, "ORA_DW.COLLATERAL").select("ACCOUNT_ID", "COLLATERAL_VALUE",
                                                                   "LAST_APPRAISAL_DATE")
-    df = (a.join(F.broadcast(b), "CUSTOMER_ID", "left").join(F.broadcast(p), "ACCOUNT_ID", "left")
-          .join(F.broadcast(c), "ACCOUNT_ID", "left"))
+    df = sql_join(sql_join(sql_join(a, b, "CUSTOMER_ID", "left"), p, "ACCOUNT_ID", "left"), c, "ACCOUNT_ID", "left")
     df = df.withColumn("LTV", F.when(F.col("COLLATERAL_VALUE") > 0,
                                      F.col("CURRENT_BALANCE") / F.col("COLLATERAL_VALUE")))
     return df.select(*INPUT_COLS)
@@ -97,7 +97,7 @@ def score(inp: DataFrame, score_date: date, score_ts: datetime, model_id: str = 
 
 def migration_matrix(scored: DataFrame, accts: DataFrame, score_date: date) -> DataFrame:
     a = accts.where(F.col("SNAPSHOT_DATE") == F.lit(score_date)).select("ACCOUNT_ID", "RISK_RATING")
-    j = scored.select("ACCOUNT_ID", "NEW_RISK_RATING", "PD", "EXPECTED_LOSS").join(a, "ACCOUNT_ID", "inner")
+    j = sql_join(scored.select("ACCOUNT_ID", "NEW_RISK_RATING", "PD", "EXPECTED_LOSS"), a, "ACCOUNT_ID", "inner")
     prev, curr = F.col("RISK_RATING"), F.col("NEW_RISK_RATING")
     return (j.where(prev.isNull() | (prev != curr))
             .select(F.lit(score_date).alias("SCORE_DATE"), "ACCOUNT_ID", prev.alias("PREV_RATING"),
@@ -107,12 +107,12 @@ def migration_matrix(scored: DataFrame, accts: DataFrame, score_date: date) -> D
 
 
 def risk_summary(scored: DataFrame) -> DataFrame:
-    """PROC MEANS NWAY class ACCOUNT_TYPE NEW_RISK_RATING; n= names the first VAR (PD)."""
-    return (class_nonmissing(scored, "ACCOUNT_TYPE", "NEW_RISK_RATING").groupBy("ACCOUNT_TYPE", "NEW_RISK_RATING")
-            .agg(F.count("PD").cast("double").alias("N_ACCOUNTS"), F.avg("PD").alias("AVG_PD"),
-                 F.avg("LGD").alias("AVG_LGD"), F.sum("EAD").alias("TOTAL_EAD"),
-                 F.sum("EXPECTED_LOSS").alias("TOTAL_EL"))
-            .orderBy("ACCOUNT_TYPE", "NEW_RISK_RATING"))
+    """PROC MEANS NWAY class ACCOUNT_TYPE NEW_RISK_RATING; n= names the first VAR (PD).
+    ACCOUNT_TYPE carries $ACCTTYPE. from the snapshot step, so it groups formatted."""
+    return class_groupby(scored, {"ACCOUNT_TYPE": "ACCTTYPE", "NEW_RISK_RATING": None}, [
+        F.count("PD").cast("double").alias("N_ACCOUNTS"), F.avg("PD").alias("AVG_PD"),
+        F.avg("LGD").alias("AVG_LGD"), F.sum("EAD").alias("TOTAL_EAD"),
+        F.sum("EXPECTED_LOSS").alias("TOTAL_EL")])
 
 
 def run(spark: SparkSession, settings, score_date: date | None = None, model_id: str = MODEL_ID,
