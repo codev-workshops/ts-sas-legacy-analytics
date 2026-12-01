@@ -69,6 +69,9 @@ def export_xlsx(data, path: str | Path, sheet: str, replace: bool = True,
     ws.append(cols)
     for r in rows:
         ws.append(r)
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.data_type = "s"                               # PROC EXPORT writes text, never formulas
     fmts = {c.upper(): excel_number_format(f) for c, f in (formats or {}).items()}
     for j, c in enumerate(cols, 1):
         nf = fmts.get(c.upper())

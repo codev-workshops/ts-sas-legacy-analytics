@@ -108,3 +108,11 @@ def test_export_xlsx_sheet_names_case_insensitive(spark, tmp_path):
     assert read_xlsx(f, "s1") == (["K"], [])
     with pytest.raises(FileExistsError):
         export_xlsx(a, f, "OTHER", replace=False)
+
+
+def test_export_xlsx_text_starting_with_equals_stays_text(spark, tmp_path):
+    f = tmp_path / "F.xlsx"
+    export_xlsx(spark.createDataFrame([("=1+1",), ("=SUM(B2:B9)",), ("a=b",)], "K string"), f, "S")
+    ws = load_workbook(f)["S"]
+    assert [ws.cell(i, 1).data_type for i in (2, 3, 4)] == ["s", "s", "s"]
+    assert read_xlsx(f, "S")[1] == [["=1+1"], ["=SUM(B2:B9)"], ["a=b"]]
