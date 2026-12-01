@@ -74,7 +74,16 @@ def test_transpose_copy_case_and_dates(spark):
                                "g string, x double, y double, c string")
     out = M.transpose(df, by="g", var="x y", copy=["c"])
     assert out.columns == ["g", "_NAME_", "COL1", "COL2", "COL3", "c"]
-    assert [r["c"] for r in out.collect()] == ["c1", "c2"]
+    assert [tuple(r) for r in out.collect()] == [("g", "x", 1.0, 3.0, 5.0, "c1"), ("g", "y", 2.0, 4.0, 6.0, "c2"),
+                                                 ("g", None, None, None, None, "c3")]
+    # SAS 9.4 PROC TRANSPOSE Example 6 shape: one VAR, every observation kept
+    ex6 = spark.createDataFrame([(s, t, float(t)) for s in ("S1", "S2") for t in range(7)],
+                                "subj string, t int, v double")
+    assert M.transpose(ex6, by="subj", var="v", copy=["t"]).count() == 14
+    ids = spark.createDataFrame([("A", -1.0, 1.0), ("A", 2.5, 2.0), ("A", 3.0, 3.0)], "k string, i double, n double")
+    assert M.transpose(ids, by="k", var="n", id="i").columns == ["k", "_NAME_", "_N1", "_2D5", "_3"]
+    long_id = spark.createDataFrame([("A", "x" * 40, 1.0)], "k string, tag string, n double")
+    assert M.transpose(long_id, by="k", var="n", id="tag").columns[-1] == "x" * 32
     cs = spark.createDataFrame([("A", "q1", 1.0), ("B", "Q1", 2.0)], "k string, tag string, n double")
     assert M.transpose(cs, by="k", var="n", id="tag").columns == ["k", "_NAME_", "q1"]
     with pytest.raises(ParmError, match="occurs twice"):
@@ -184,6 +193,7 @@ def test_get_dups_matches_sql(golden, long):
     assert M.get_dups(long, "id grp", proc="sql").count() == 2
     with pytest.raises(ParmError, match="not present"):
         M.get_dups(long, "nope")
+    assert M.get_dups(long, "ID GRP").columns == M.get_dups(long, "id grp").columns
     assert M.get_dups(long, ["id"]).count() == 2  # a and c
 
 

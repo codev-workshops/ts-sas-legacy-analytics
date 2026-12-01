@@ -182,11 +182,19 @@ def kill(spark: SparkSession, settings, lib: str = "WORK", save: Iterable[str] |
 
 
 # ---- %transpose (PROC TRANSPOSE) ---------------------------------------------
-def _sas_name(name: Column, prefixed: bool) -> Column:
-    # PROC TRANSPOSE ID names under VALIDVARNAME=V7: invalid characters become
-    # "_", and a name starting with a digit gets a leading "_" (no PREFIX=)
-    n = F.regexp_replace(name, r"[^A-Za-z0-9_]", "_")
-    return n if prefixed else F.when(n.rlike("^[0-9]"), F.concat(F.lit("_"), n)).otherwise(n)
+_NUM_CONST = r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$"
+
+
+def _sas_name(raw: Column, prefix: str | None) -> Column:
+    # PROC TRANSPOSE ID names under VALIDVARNAME=V7: in a numeric constant
+    # "+" -> P, "-" -> N, "." -> D; other invalid characters become "_"; a name
+    # starting with a digit gets a leading "_" (no PREFIX=); 32 characters max
+    is_const = raw.rlike(_NUM_CONST)
+    v = F.when(is_const, F.translate(raw, "+-.", "PND")).otherwise(raw)
+    n = F.regexp_replace(F.concat(F.lit(prefix or ""), v), r"[^A-Za-z0-9_]", "_")
+    if not prefix:
+        n = F.when(is_const | n.rlike("^[0-9]"), F.concat(F.lit("_"), n)).otherwise(n)
+    return F.substring(n, 1, 32)
 
 
 def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequence[str] | str | None = None,
@@ -247,7 +255,7 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
             raw = best(idc)
         else:
             raise ParmError(f"Unsupported ID variable type {types[id.upper()].simpleString()} for {id}")
-        d = d.withColumn("__name0", _sas_name(F.concat(F.lit(prefix or ""), raw), bool(prefix)))
+        d = d.withColumn("__name0", _sas_name(raw, prefix))
         d = d.withColumn("__key", F.upper("__name0"))  # SAS variable names are case-insensitive
         dup = d.groupBy(*by, "__key").agg(F.count(F.lit(1)).alias("n"), F.first("__name0").alias("v")) \
             .where("n > 1").limit(1).collect()
@@ -274,11 +282,20 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
         out = out.withColumnRenamed(k, display[k])
     keys = [display[k] for k in keys]
     if copy:
-        # COPY: output row n of a BY group takes the values of input row n (missing past the end)
+        # COPY: each BY group has max(nobs, nVAR) output rows; row n carries the
+        # COPY values of input row n, and rows past either end are missing-padded
         cw = Window.partitionBy(*by).orderBy("__ord") if by else Window.orderBy("__ord")
         cp = df.withColumn("__ord", F.monotonically_increasing_id()) \
-            .select(*by, *copy, (F.row_number().over(cw) - 1).alias("__vi"))
-        out = out.join(cp, [*by, "__vi"], "left") if by else out.join(cp, ["__vi"], "left")
+            .select(*[F.col(b).alias(f"__cb{i}") for i, b in enumerate(by)],
+                    *[F.col(c).alias(f"__cc{i}") for i, c in enumerate(copy)],
+                    (F.row_number().over(cw) - 1).alias("__cvi"))
+        # by name only: out and cp share df's lineage, so Column refs would be ambiguous
+        cond = [F.col(b).eqNullSafe(F.col(f"__cb{i}")) for i, b in enumerate(by)] + [F.col("__vi") == F.col("__cvi")]
+        rest = [c for c in out.columns if c not in by and c != "__vi"]
+        out = out.join(cp, cond, "full_outer").select(
+            *[F.coalesce(F.col(b), F.col(f"__cb{i}")).alias(b) for i, b in enumerate(by)],
+            F.coalesce(F.col("__vi"), F.col("__cvi")).alias("__vi"), *rest,
+            *[F.col(f"__cc{i}").alias(c) for i, c in enumerate(copy)])
     out = out.orderBy(*by, "__vi") if sort else out.orderBy("__vi")
     out = out.drop("__vi")
     out = out.drop("__name") if name is None else out.withColumnRenamed("__name", name)
@@ -342,9 +359,11 @@ def get_dups(df: DataFrame, varlist: Sequence[str] | str, proc: str = "MEANS") -
     (``select count(1) as count, * ... group by ... having count > 1``)."""
     keys = varlist.split() if isinstance(varlist, str) else list(varlist)
     proc = parmv("proc", proc, val="MEANS SQL")
-    missing = [k for k in keys if k.upper() not in {c.upper() for c in df.columns}]
+    actual = {c.upper(): c for c in df.columns}
+    missing = [k for k in keys if k.upper() not in actual]
     if missing:
         raise ParmError(f"The variable {missing[0]} is not present in the dataset")
+    keys = [actual[k.upper()] for k in keys]  # SAS names are case-insensitive
     if proc == "SQL":
         w = Window.partitionBy(*keys)
         return (df.withColumn("count", F.count(F.lit(1)).over(w)).where("count > 1")
