@@ -182,3 +182,17 @@ sas -autoexec Config/autoexec_local.sas -set SAS_REPO_ROOT "$PWD" -sysin docker/
 Until then, the PySpark migration (`migration/`) checks these programs against a
 reference implementation of the SAS logic. Those expected outputs are labelled
 `reference`, not SAS-generated.
+
+## Format probe (Phase 1 reference)
+
+`docker/sas/export_format_probe.sas` formats every vector in
+`Data/csv/format_probe/VECTORS.csv` with the estate's PROC FORMAT catalogs, plus
+`DOLLAR18.2`, `5.1`, `4.` and `DATE9.`, and writes `golden/formats__probe.csv`.
+`migration/scripts/make_format_probe.py` regenerates both files from
+`migration/lookups/sas_formats.csv`.
+
+```bash
+docker compose -f docker/compose.yml run --rm -v /data/sas:/data/sas sas \
+  sas -autoexec /opt/sas/custom/Config/autoexec_local.sas \
+      -sysin /opt/sas/custom/docker/sas/export_format_probe.sas -log /data/sas/logs/format_probe.log
+```
