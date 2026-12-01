@@ -26,6 +26,8 @@ def excel_number_format(sas_format: str | None) -> str | None:
     if not sas_format:
         return None
     f = sas_format.strip().upper()
+    if f.startswith("DATETIME"):
+        return "ddmmmyyyy hh:mm:ss"
     if f.startswith(("DATE", "YYMMDD")):
         return "ddmmmyyyy" if f.startswith("DATE") else "yyyy-mm-dd"
     m = _NUM.fullmatch(f)
@@ -40,6 +42,15 @@ _MAX_CELL = 32767
 
 
 def _cell(v):
+    if type(v).__module__ == "numpy":
+        import numpy as np
+        if isinstance(v, np.datetime64):                           # .item() gives int ns for [ns]
+            import pandas as pd
+            v = None if np.isnat(v) else pd.Timestamp(v).to_pydatetime()
+        else:
+            v = v.item()
+    if type(v).__name__ in ("Timestamp", "NaTType") and type(v).__module__.startswith("pandas"):
+        v = None if v != v else v.to_pydatetime()
     if isinstance(v, bool):
         return int(v)
     if isinstance(v, float) and not math.isfinite(v):
@@ -54,7 +65,7 @@ def _rows(data) -> tuple[list[str], list[list]]:
         cols, raw = list(data.columns), data.collect()
     else:                                                          # pandas DataFrame
         cols, raw = [str(c) for c in data.columns], data.itertuples(index=False)
-    return cols, [[_cell(v.item() if hasattr(v, "item") else v) for v in r] for r in raw]
+    return [_cell(c) for c in cols], [[_cell(v) for v in r] for r in raw]
 
 
 def export_xlsx(data, path: str | Path, sheet: str, replace: bool = True,

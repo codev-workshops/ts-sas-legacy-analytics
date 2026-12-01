@@ -10,7 +10,7 @@ from migration.utils.export import excel_number_format, export_xlsx, read_xlsx
 
 
 @pytest.mark.parametrize("sas,xl", [("dollar20.2", '"$"#,##0.00'), ("comma12.", "#,##0"), ("percent8.4", "0.0000%"),
-                                    ("8.2", "0.00"), ("date9.", "ddmmmyyyy"), ("$ACCTTYPE.", None), (None, None)])
+                                    ("8.2", "0.00"), ("date9.", "ddmmmyyyy"), ("datetime20.", "ddmmmyyyy hh:mm:ss"), ("$ACCTTYPE.", None), (None, None)])
 def test_excel_number_format(sas, xl):
     assert excel_number_format(sas) == xl
 
@@ -137,3 +137,19 @@ def test_regulatory_export_imports_without_spark():
     import subprocess
     import sys
     subprocess.run([sys.executable, "-c", "import migration.jobs.reports.regulatory_report_export"], check=True)
+
+
+def test_export_xlsx_numpy_and_pandas_datetimes(tmp_path):
+    import numpy as np
+    import pandas as pd
+    from datetime import datetime
+    f = tmp_path / "D.xlsx"
+    df = pd.DataFrame({"T": pd.Series([np.datetime64("2024-01-31T10:20:30", "ns"), np.datetime64("NaT", "ns")], dtype=object),
+                       "P": [pd.Timestamp("2024-01-31 10:20:30"), pd.NaT]})
+    export_xlsx(df, f, "S", formats={"T": "datetime20."})
+    ws = load_workbook(f)["S"]
+    assert ws.cell(2, 1).value == datetime(2024, 1, 31, 10, 20, 30) and ws.cell(2, 2).value == ws.cell(2, 1).value
+    assert ws.cell(3, 1).value is None and ws.cell(3, 2).value is None
+    assert ws.cell(2, 1).number_format == "ddmmmyyyy hh:mm:ss"
+    with pytest.raises(ValueError):
+        export_xlsx(pd.DataFrame({"x" * 32768: [1]}), f, "S")

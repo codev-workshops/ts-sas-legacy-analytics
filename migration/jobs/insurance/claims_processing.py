@@ -12,7 +12,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, table_exists
-from migration.utils.alerting import send_alert
+from migration.utils.alerting import notify
 from migration.utils.delta_io import proc_append
 from migration.utils.formats import w_d
 from migration.utils.macros import hash_lookup
@@ -91,10 +91,11 @@ def run(spark: SparkSession, settings, proc_date: date | None = None) -> dict:
     n_reg = proc_append(spark, settings, "STG_INS.CLAIMS_REGISTER", combined)
     n_rev = proc_append(spark, settings, "STG_INS.CLAIMS_REVIEW_QUEUE", review)
     n_fraud = alerts.count()
+    sent = None
     if n_fraud:
         proc_append(spark, settings, "STG_INS.FRAUD_ALERTS", alerts)
-        send_alert(settings, to="ONCALL", severity="CRITICAL", job="claims_processing",
+        sent = notify(settings, to=settings.email_oncall, severity="CRITICAL", job="claims_processing",
                    subject=f"SIU ALERT: {n_fraud} high-risk claims on {settings.curr_dt}",
                    body=f"{n_fraud} claims flagged for SIU review. See STG_INS.FRAUD_ALERTS.")
     return {"feed": feed.count(), "invalid": invalid.count(), "registered": n_reg, "review": n_rev,
-            "fraud_alerts": n_fraud}
+            "fraud_alerts": n_fraud, "alert_sent": sent}

@@ -96,3 +96,16 @@ def send_alert(settings, to: str, subject: str, body: str = "", severity: str = 
         raise AlertError(f"SNS publish failed: {e}") from e
     alert.attributes["list"] = list_name
     return alert
+
+
+def notify(settings, to: str, subject: str, body: str = "", severity: str = "INFO", job: str = "",
+           **kw) -> bool:
+    """%sendmail inside a job step. A transport failure (AlertError) is logged, not raised: the
+    step's data outputs are already written, so a dead mail/SNS endpoint must neither fail nor
+    re-run the step. Returns whether the alert was sent. Bad arguments still raise."""
+    try:
+        send_alert(settings, to=to, subject=subject, body=body, severity=severity, job=job, **kw)
+        return True
+    except AlertError as e:
+        log.error("alert NOT sent (to=%s subject=%s): %s", to, subject, e)
+        return False

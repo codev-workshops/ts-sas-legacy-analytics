@@ -12,7 +12,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
-from migration.utils.alerting import send_alert
+from migration.utils.alerting import notify
 from migration.utils.macros import ParmError, parmv
 from migration.utils.sasdates import le, lt
 from migration.utils.summary import class_groupby
@@ -103,7 +103,7 @@ def run(spark: SparkSession, settings, run_date: date | None = None, region: str
         log.warning("%d data quality exceptions found", n_exc)
         write_table(exc, settings, "STG_BANK.ACCT_EXCEPTIONS", mode="append")
         if n_exc > EXCEPTION_ALERT_THRESHOLD:
-            send_alert(settings, to="ONCALL", severity="ERROR", job="load_customer_accounts",
+            notify(settings, to=settings.email_oncall, severity="ERROR", job="load_customer_accounts",
                        subject=f"ALERT: {n_exc} account exceptions on {settings.curr_dt}",
                        body="Critical volume of account exceptions. Review STG_BANK.ACCT_EXCEPTIONS.")
     n = snapshot.count()
