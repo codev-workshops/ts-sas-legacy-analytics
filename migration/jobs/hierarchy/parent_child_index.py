@@ -47,7 +47,11 @@ def ancestry(source: DataFrame) -> DataFrame:
     for _ in range(limit):
         if cur.where(F.col("_next").isNotNull()).limit(1).count() == 0:
             break
-        cur = (cur.join(links, cur["_next"] == links["_a"], "left")
+        cur = cur.join(links, cur["_next"] == links["_a"], "left")
+        orphan = cur.where(F.col("_next").isNotNull() & F.col("_a").isNull()).select("acct", "_next").limit(1).collect()
+        if orphan:  # SAS: failed KEY= leaves parent set, so the DO WHILE never ends
+            raise HierarchyError(f"acct {orphan[0]['acct']}: parent {orphan[0]['_next']} not in source")
+        cur = (cur
                .withColumn("path", F.when(F.col("_next").isNotNull(), F.concat(F.array("_next"), "path"))
                            .otherwise(F.col("path")))
                .withColumn("_next", F.when(F.col("_next").isNotNull(), F.col("_p")))

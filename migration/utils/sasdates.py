@@ -35,6 +35,29 @@ def lt(x, y) -> Column:
     return F.when(x.isNull(), y.isNotNull()).when(y.isNull(), F.lit(False)).otherwise(x < y)
 
 
+def gt(x, y) -> Column:
+    """SAS `x > y`: true for nonmissing x against missing y."""
+    x, y = _c(x), _c(y) if not isinstance(y, (int, float)) else F.lit(y)
+    return F.when(x.isNull(), F.lit(False)).when(y.isNull(), F.lit(True)).otherwise(x > y)
+
+
+def ge(x, y) -> Column:
+    """SAS `x >= y` (. >= . is true)."""
+    x, y = _c(x), _c(y) if not isinstance(y, (int, float)) else F.lit(y)
+    return F.when(x.isNull(), y.isNull()).when(y.isNull(), F.lit(True)).otherwise(x >= y)
+
+
+def class_nonmissing(df, *cols):
+    """PROC MEANS/SUMMARY CLASS without MISSING drops rows with a missing class value
+    (null, or blank for character)."""
+    for c in cols:
+        cond = F.col(c).isNotNull()
+        if dict(df.dtypes)[c] == "string":
+            cond = cond & (F.trim(F.col(c)) != "")
+        df = df.where(cond)
+    return df
+
+
 def le(x, y) -> Column:
     """SAS `x <= y` (missing <= anything is true)."""
     x, y = _c(x), _c(y) if not isinstance(y, (int, float)) else F.lit(y)

@@ -141,9 +141,11 @@ def valuation():
              "SUM_INSURED", "DEDUCTIBLE", "RISK_CATEGORY", "UNDERWRITING_CLASS", "AGENT_ID", "BRANCH_CODE"]
     inf = []
     for p in load("raw_ins/POLICIES.csv"):
-        if p["STATUS"] == "ACTIVE" and le(p["EFFECTIVE_DATE"], val) and ge(p["EXPIRATION_DATE"], val):
+        if p["STATUS"] == "ACTIVE" and le(p["EFFECTIVE_DATE"], val) and ge(p["EXPIRATION_DATE"], val) \
+                and p["EXPIRATION_DATE"] is not None:
             r = {k: p[k] for k in pcols}
-            r["POLICY_AGE_MONTHS"] = float(intck_month(p["EFFECTIVE_DATE"], val))
+            eff = p["EFFECTIVE_DATE"]
+            r["POLICY_AGE_MONTHS"] = float(intck_month(eff, val)) if eff else None
             r["MONTHS_TO_EXPIRY"] = float(intck_month(val, p["EXPIRATION_DATE"]))
             r["RENEWAL_DUE_FLAG"] = "Y" if p["EXPIRATION_DATE"] <= month_begin(val, 3) else "N"
             m = smin(12, intck_month(smax(p["EFFECTIVE_DATE"], jan1), smin(val, p["EXPIRATION_DATE"])))
@@ -192,7 +194,8 @@ def valuation():
                      "IBNR_ESTIMATE", "TOTAL_RESERVE", "VALUATION_DATE"])
     lob = defaultdict(list)
     for r in out:
-        lob[r["POLICY_TYPE"]].append(r)
+        if r["POLICY_TYPE"]:                       # CLASS without MISSING drops blank class
+            lob[r["POLICY_TYPE"]].append(r)
     summ = []
     for t in sorted(lob):
         rs = lob[t]

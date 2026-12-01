@@ -12,6 +12,7 @@ from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
 from migration.utils.delta_io import proc_append
+from migration.utils.sasdates import class_nonmissing, le, lt
 
 MODEL_ID = "CRM-2023-Q4-v2"
 SCORED_TYPES = ["MTG", "AUTO", "PERS", "CC", "LOC", "HELC"]
@@ -44,14 +45,21 @@ def _ladder(c, bands, other, missing, upper: bool):
     return F.when(col.isNull(), F.lit(missing)).otherwise(expr.otherwise(other))
 
 
+def bureau_latest(b: DataFrame, score_date: date) -> DataFrame:
+    """ON b.SCORE_DATE = (select max(SCORE_DATE) ... where SCORE_DATE <= d): every bureau
+    row on the latest date joins. SAS SQL `=` is true for . = ., so when a customer has
+    no dated score <= d the max is missing and rows with a missing SCORE_DATE join."""
+    latest = b.groupBy(F.col("CUSTOMER_ID").alias("__cid")).agg(
+        F.max(F.when(le("SCORE_DATE", F.lit(score_date)), F.col("SCORE_DATE"))).alias("__max"))
+    j = b.join(latest, F.col("CUSTOMER_ID").eqNullSafe(F.col("__cid")))
+    return j.where(F.col("SCORE_DATE").eqNullSafe(F.col("__max"))).select("CUSTOMER_ID", *BUREAU)
+
+
 def score_input(spark: SparkSession, settings, score_date: date) -> DataFrame:
     a = read_table(spark, settings, "STG_BANK.CUST_ACCOUNTS_DAILY").where(
         (F.col("SNAPSHOT_DATE") == F.lit(score_date)) & F.col("ACCOUNT_TYPE").isin(*SCORED_TYPES)).select(*ACCT)
     b = read_table(spark, settings, "ORA_DW.BUREAU_SCORES")
-    latest = (b.where(F.col("SCORE_DATE") <= F.lit(score_date)).groupBy("CUSTOMER_ID")
-              .agg(F.max("SCORE_DATE").alias("SCORE_DATE")))
-    # ON b.SCORE_DATE = (select max(...)): every bureau row on the latest date joins
-    b = b.join(latest, ["CUSTOMER_ID", "SCORE_DATE"]).select("CUSTOMER_ID", *BUREAU)
+    b = bureau_latest(b, score_date)
     p = read_table(spark, settings, "ORA_DW.PAYMENT_HISTORY").select("ACCOUNT_ID", *PAYMENT)
     c = read_table(spark, settings, "ORA_DW.COLLATERAL").select("ACCOUNT_ID", "COLLATERAL_VALUE",
                                                                   "LAST_APPRAISAL_DATE")
@@ -79,7 +87,7 @@ def score(inp: DataFrame, score_date: date, score_ts: datetime, model_id: str = 
     ead = F.when(typ.isin(*REVOLVING), bal + 0.50 * (lim - bal)).otherwise(bal)
     rating = None
     for bound, r in PD_BANDS:
-        rating = F.when(F.col("PD") < bound, r) if rating is None else rating.when(F.col("PD") < bound, r)
+        rating = F.when(lt("PD", bound), r) if rating is None else rating.when(lt("PD", bound), r)
     return (inp.withColumn("PD", pd_).withColumn("LGD", lgd).withColumn("EAD", ead)
             .withColumn("EXPECTED_LOSS", F.col("PD") * F.col("LGD") * F.col("EAD"))
             .withColumn("NEW_RISK_RATING", rating.otherwise(7).cast("double"))
@@ -100,7 +108,7 @@ def migration_matrix(scored: DataFrame, accts: DataFrame, score_date: date) -> D
 
 def risk_summary(scored: DataFrame) -> DataFrame:
     """PROC MEANS NWAY class ACCOUNT_TYPE NEW_RISK_RATING; n= names the first VAR (PD)."""
-    return (scored.groupBy("ACCOUNT_TYPE", "NEW_RISK_RATING")
+    return (class_nonmissing(scored, "ACCOUNT_TYPE", "NEW_RISK_RATING").groupBy("ACCOUNT_TYPE", "NEW_RISK_RATING")
             .agg(F.count("PD").cast("double").alias("N_ACCOUNTS"), F.avg("PD").alias("AVG_PD"),
                  F.avg("LGD").alias("AVG_LGD"), F.sum("EAD").alias("TOTAL_EAD"),
                  F.sum("EXPECTED_LOSS").alias("TOTAL_EL"))

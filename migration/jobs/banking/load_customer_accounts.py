@@ -14,6 +14,7 @@ from pyspark.sql import functions as F
 from migration.config.sources import read_table, write_table
 from migration.utils.alerting import send_alert
 from migration.utils.macros import ParmError, parmv
+from migration.utils.sasdates import le, lt
 
 log = logging.getLogger(__name__)
 
@@ -33,13 +34,20 @@ def intck_month(start, end):
 
 
 def extract(spark: SparkSession, settings, run_date: date, region: str) -> DataFrame:
-    a = read_table(spark, settings, "ORA_DW.CUST_ACCOUNTS").alias("a")
-    d = read_table(spark, settings, "ORA_DW.CUST_DEMOGRAPHICS").alias("d")
-    raw = (a.join(d, F.col("a.CUSTOMER_ID") == F.col("d.CUSTOMER_ID"), "inner")
-           .where(~F.col("a.ACCOUNT_STATUS").isin("W", "C") & (F.col("a.OPEN_DATE") <= F.lit(run_date))))
+    raw = join_filter(read_table(spark, settings, "ORA_DW.CUST_ACCOUNTS"),
+                      read_table(spark, settings, "ORA_DW.CUST_DEMOGRAPHICS"), run_date, region)
+    return raw.select(*[F.col(f"a.{c}") for c in ACCT_COLS], *[F.col(f"d.{c}") for c in DEMO_COLS])
+
+
+def join_filter(a: DataFrame, d: DataFrame, run_date: date, region: str = "ALL") -> DataFrame:
+    """SQL inner join + WHERE; SAS SQL matches missing keys and `. <= date` is true."""
+    a, d = a.alias("a"), d.alias("d")
+    raw = (a.join(d, F.col("a.CUSTOMER_ID").eqNullSafe(F.col("d.CUSTOMER_ID")), "inner")
+           .where(~F.coalesce(F.col("a.ACCOUNT_STATUS").isin("W", "C"), F.lit(False))
+                  & le(F.col("a.OPEN_DATE"), F.lit(run_date))))
     if region != "ALL":
         raw = raw.where(F.col("d.REGION_CODE") == region)
-    return raw.select(*[F.col(f"a.{c}") for c in ACCT_COLS], *[F.col(f"d.{c}") for c in DEMO_COLS])
+    return raw
 
 
 def derive(raw: DataFrame, run_date: date) -> DataFrame:
@@ -57,11 +65,12 @@ def derive(raw: DataFrame, run_date: date) -> DataFrame:
 
 
 def exceptions(derived: DataFrame) -> DataFrame:
-    """One row per rule hit, in SAS output order. The DATA step outputs exceptions
+    """One row per rule hit (run() orders by CUSTOMER_ID, ACCOUNT_ID, rule = SAS output
+    order). The DATA step outputs exceptions
     before SNAPSHOT_DATE/LOAD_TIMESTAMP are set, and its DROP removes the code,
     so the rows are the snapshot columns with those two missing."""
     rules = [
-        (1, F.col("ACCOUNT_TYPE").isin("CHK", "SAV", "MMA", "CD") & (F.col("CURRENT_BALANCE") < 0)),
+        (1, F.col("ACCOUNT_TYPE").isin("CHK", "SAV", "MMA", "CD") & lt("CURRENT_BALANCE", 0)),  # SAS: . < 0
         (2, F.col("UTILIZATION_PCT") > 95),
         (3, F.col("RISK_RATING").isNull()),
     ]

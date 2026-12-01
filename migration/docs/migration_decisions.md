@@ -86,12 +86,16 @@ Legend:
 |---|---|---|---|
 | `RETAIN` + `BY` + `first.ACCOUNT_ID` running balance | `daily_transaction_processing` | `PRE_TXN_BALANCE` at the group's first row + `sum(delta)` over `Window.partitionBy(ACCOUNT_ID).orderBy(ACCOUNT_ID, TRANSACTION_DATE, TRANSACTION_ID)`; a missing PRE/delta makes the rest of the group missing (SAS `+` propagates missing) | No sequential PDV in Spark; the window reproduces the BY order exactly |
 | Lazy reads around `PROC APPEND` | `daily_transaction_processing`, `credit_risk_scoring`, `claims_processing` | `localCheckpoint(eager=True)` before appending | SAS steps run in sequence; a lazy Spark plan would re-read the appended Delta table (TXN_STATS must see pre-append history) |
-| `PROC APPEND BASE= DATA= FORCE` | all appends | `utils.delta_io.proc_append`: create if absent, else conform to base columns (drop extras, null-fill) and Delta append; `merge_into` for idempotent reruns | Delta's transaction log replaces `%lock` |
+| `PROC APPEND BASE= DATA= FORCE` | all appends | `utils.delta_io.proc_append`: create if absent, else conform to base columns (drop extras, null-fill) and Delta append. Like SAS, a rerun appends again (rows duplicate); `merge_into` exists for idempotent loads and the Phase 5 workflow must guard reruns | Delta's transaction log replaces `%lock` |
 | `declare hash` + `find()` | `claims_processing` | `utils.macros.hash_lookup` (broadcast join, first key wins) | Same semantics as the hash load |
 | `SET ... KEY=acct / UNIQUE` inside `DO WHILE` | `Parent-Child-Index` | Iterative broadcast self-join until every row reaches its root; cycle → `HierarchyError` | No keyed row-at-a-time reads in Spark |
 | `Lev1-Lev&max_hier` arrays, `lev{i}=lev{i-1}` | `Parent-Child-Index` | Column-list comprehension sized by data max depth + coalesce chain | Dynamic width preserved without macro code generation |
 | `PROC SUMMARY CLASS / TYPES`, `PROC MEANS NWAY` | all | `utils.summary.proc_summary` (one `groupBy().agg()` per type, `_TYPE_`/`_FREQ_`, SAS row order) | |
 | SAS missing comparisons (`. < x`, `. <= x` true) | `monthly_regulatory_reporting` (MTG `LTV <= 0.80`), `claims_processing`, `daily_transaction_processing` (OVERDRAFT) | explicit `isNull()` / `utils.sasdates.le/lt` | Spark null comparisons are null (false) |
+| SAS missing comparisons (`x > .`, `. <= d`, `. = .` true in SQL) | claims validation/adjudication, policy in-force, NEG_BAL, OPEN_DATE filter, bureau latest-score join | `utils.sasdates.lt/le/gt/ge`, `eqNullSafe` for SQL/MERGE key equality | Spark null comparisons are null (false) |
+| `CLASS` without `MISSING` | PROC MEANS in policy_valuation, credit_risk_scoring | `utils.sasdates.class_nonmissing` before `groupBy` | SAS drops missing class rows; Spark keeps a null group |
+| Orphan parent in `SET KEY=` walk | `Parent-Child-Index` | `HierarchyError` | SAS loops forever (failed KEY= keeps `parent`); fail loud instead |
+| `hier $200` | `Parent-Child-Index` | no truncation (string column) | SAS silently truncates paths over 200 chars; estate depth is 5 |
 | `%export_xlsx` in monthly reporting | `monthly_regulatory_reporting` | deferred to Phase 4 (`jobs/reports`) | Exports are Phase 4 scope |
 | `%goto ABORT` on missing feed | daily txn, claims | `FeedMissing` exception (workflow task failure, Phase 5) | |
 

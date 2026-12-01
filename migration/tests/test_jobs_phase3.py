@@ -113,3 +113,93 @@ def test_phase3_golden_harness(tmp_path):
                        env=env, capture_output=True, text=True)
     fails = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
     assert r.returncode == 0 and not fails, fails or r.stderr[-2000:]
+
+
+# --- SAS missing-value semantics (Phase 3 gate attempt 1, D1) ---------------------------------
+
+def test_sas_gt_ge(spark):
+    from migration.utils.sasdates import ge, gt
+    df = spark.createDataFrame([(1.0, None), (None, 1.0), (None, None), (2.0, 2.0)], "x double, y double")
+    assert [(r.gt, r.ge) for r in df.select(gt("x", "y").alias("gt"), ge("x", "y").alias("ge")).collect()] == \
+        [(True, True), (False, False), (False, True), (False, True)]
+
+
+def _claims_frames(spark):
+    feed = spark.createDataFrame(
+        [("C1", "P1", "K", date(2024, 1, 10), 500.0), ("C2", "P2", "K", date(2024, 1, 10), 500.0),
+         ("C3", "P3", "K", date(2024, 1, 10), 500.0)],
+        "CLAIM_ID string, POLICY_ID string, CLAIMANT_ID string, LOSS_DATE date, CLAIMED_AMOUNT double")
+    pol = spark.createDataFrame(
+        [("P1", "ACTIVE", "AUTO", 1e5, 100.0, date(2023, 1, 1), None),
+         ("P2", "ACTIVE", "AUTO", None, 100.0, date(2023, 1, 1), date(2025, 1, 1)),
+         ("P3", "ACTIVE", "AUTO", 1e5, 100.0, None, date(2025, 1, 1))],
+        "POLICY_ID string, STATUS string, POLICY_TYPE string, SUM_INSURED double, DEDUCTIBLE double, "
+        "EFFECTIVE_DATE date, EXPIRATION_DATE date")
+    return feed, pol
+
+
+def test_claims_missing_expiry_and_sum_insured_rejected(spark):
+    feed, pol = _claims_frames(spark)
+    ok, bad = C.validate(feed, pol)
+    assert {r["CLAIM_ID"]: r["__err"] for r in bad.collect()} == {"C1": "outside period", "C2": "exceeds SI"}
+    assert [r.CLAIM_ID for r in ok.collect()] == ["C3"]      # . < LOSS_DATE: not before a missing start
+
+
+def test_pend_reason_missing_sum_insured(spark):
+    fc = spark.createDataFrame([("X", 10.0, 100.0, None, 0.0, "WL", "MEDIUM")],
+                               "CLAIM_ID string, FRAUD_SCORE double, CLAIMED_AMOUNT double, SUM_INSURED double, "
+                               "DEDUCTIBLE double, POLICY_TYPE string, FRAUD_RISK string")
+    assert C.adjudicate(fc).first().ADJUDICATION_REASON == "Medium fraud risk; Exceeds 25% threshold"
+
+
+def test_policy_missing_effective_is_in_force_and_blank_class_dropped(spark):
+    from migration.jobs.insurance import policy_valuation as V
+    pol = spark.createDataFrame(
+        [("Q1", "C", "AUTO", None, date(2024, 6, 30), 1200.0, "ACTIVE"),
+         ("Q2", "C", None, date(2023, 1, 1), date(2024, 6, 30), 1200.0, "ACTIVE"),
+         ("Q3", "C", "AUTO", date(2023, 1, 1), None, 1200.0, "ACTIVE")],
+        "POLICY_ID string, CUSTOMER_ID string, POLICY_TYPE string, EFFECTIVE_DATE date, EXPIRATION_DATE date, "
+        "ANNUAL_PREMIUM double, STATUS string")
+    for c in ["SUM_INSURED", "DEDUCTIBLE"]:
+        pol = pol.withColumn(c, F.lit(None).cast("double"))
+    for c in ["RISK_CATEGORY", "UNDERWRITING_CLASS", "AGENT_ID", "BRANCH_CODE"]:
+        pol = pol.withColumn(c, F.lit(None).cast("string"))
+    inf = V.inforce(pol, date(2024, 1, 31), "ALL")
+    assert sorted(r.POLICY_ID for r in inf.collect()) == ["Q1", "Q2"]
+    assert inf.where("POLICY_ID = 'Q1'").first().POLICY_AGE_MONTHS is None
+    pv = inf.withColumn("TOTAL_INCURRED", F.lit(1.0)).withColumn("TOTAL_PAID", F.lit(0.0)) \
+        .withColumn("TOTAL_RESERVE", F.lit(0.0)).withColumn("IBNR_ESTIMATE", F.lit(0.0))
+    assert [r.POLICY_TYPE for r in V.loss_ratio_summary(pv).collect()] == ["AUTO"]
+
+
+def test_neg_bal_missing_balance_and_missing_open_date(spark):
+    from migration.jobs.banking import load_customer_accounts as L
+    a = spark.createDataFrame(
+        [("A1", "U1", "CHK", None, "A", None), ("A2", "U1", "SAV", -5.0, "A", date(2020, 1, 1)),
+         ("A3", "U1", "SAV", 5.0, "C", date(2020, 1, 1))],
+        "ACCOUNT_ID string, CUSTOMER_ID string, ACCOUNT_TYPE string, CURRENT_BALANCE double, ACCOUNT_STATUS string, "
+        "OPEN_DATE date")
+    d = spark.createDataFrame([("U1", "NE")], "CUSTOMER_ID string, REGION_CODE string")
+    j = L.join_filter(a, d, date(2024, 1, 31))
+    assert sorted(r["ACCOUNT_ID"] for r in j.select("a.ACCOUNT_ID").collect()) == ["A1", "A2"]
+    der = j.select("a.*").withColumn("UTILIZATION_PCT", F.lit(None).cast("double")) \
+        .withColumn("RISK_RATING", F.lit(1.0))
+    rules = L.exceptions(der).where("__rule = 1")
+    assert sorted(r.ACCOUNT_ID for r in rules.collect()) == ["A1", "A2"]
+
+
+def test_bureau_latest_missing_score_date_matches(spark):
+    from migration.jobs.banking import credit_risk_scoring as R
+    cols = ", ".join(f"{c} double" for c in R.BUREAU if c != "SCORE_DATE")
+    b = spark.createDataFrame([], f"CUSTOMER_ID string, SCORE_DATE date, {cols}")
+    rows = [("U1", date(2023, 12, 1)), ("U1", date(2024, 1, 15)), ("U1", date(2024, 3, 1)), ("U2", None),
+            ("U3", date(2024, 5, 1))]
+    b = spark.createDataFrame([(c, d_, float(i)) + (None,) * (len(b.columns) - 3) for i, (c, d_) in enumerate(rows)],
+                              b.schema)
+    got = sorted((r.CUSTOMER_ID, r.FICO_SCORE) for r in R.bureau_latest(b, date(2024, 1, 31)).collect())
+    assert got == [("U1", 1.0), ("U2", 3.0)]   # U3: max is missing and it has no missing-date row
+
+
+def test_hierarchy_orphan_parent_raises(spark):
+    with pytest.raises(P.HierarchyError, match="not in source"):
+        P.ancestry(P.source_df(spark, [("A", None, 1), ("B", "Z", 1)])).collect()

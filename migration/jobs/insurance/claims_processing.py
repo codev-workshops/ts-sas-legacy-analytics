@@ -16,7 +16,7 @@ from migration.utils.alerting import send_alert
 from migration.utils.delta_io import proc_append
 from migration.utils.formats import w_d
 from migration.utils.macros import hash_lookup
-from migration.utils.sasdates import le, lt
+from migration.utils.sasdates import gt, le, lt
 
 POLICY_VARS = ["POLICY_TYPE", "SUM_INSURED", "DEDUCTIBLE", "EFFECTIVE_DATE", "EXPIRATION_DATE"]
 SMALL_CLAIM_TYPES = ["AUTO", "HOME", "RENT"]
@@ -33,8 +33,8 @@ def validate(feed: DataFrame, policies: DataFrame) -> tuple[DataFrame, DataFrame
                     active.withColumn("__hit", F.lit(True)), keys="POLICY_ID", vars=POLICY_VARS + ["__hit"])
     loss, eff, exp_ = F.col("LOSS_DATE"), F.col("EFFECTIVE_DATE"), F.col("EXPIRATION_DATE")
     err = (F.when(F.col("__hit").isNull(), "not found")
-           .when(lt(loss, eff) | (F.coalesce(loss > exp_, F.lit(False))), "outside period")
-           .when(F.coalesce(F.col("CLAIMED_AMOUNT") > F.col("SUM_INSURED"), F.lit(False)), "exceeds SI"))
+           .when(lt(loss, eff) | gt(loss, exp_), "outside period")
+           .when(gt("CLAIMED_AMOUNT", "SUM_INSURED"), "exceeds SI"))
     j = j.withColumn("__err", err)
     cols = feed.columns + POLICY_VARS
     return j.where(F.col("__err").isNull()).select(*cols), j.where(F.col("__err").isNotNull())
@@ -42,7 +42,9 @@ def validate(feed: DataFrame, policies: DataFrame) -> tuple[DataFrame, DataFrame
 
 def fraud_check(valid: DataFrame, fraud: DataFrame) -> DataFrame:
     f = fraud.select("POLICY_ID", "CLAIMANT_ID", "FRAUD_SCORE", "INDICATOR_FLAGS")
-    j = valid.join(F.broadcast(f), ["POLICY_ID", "CLAIMANT_ID"], "left")
+    f = F.broadcast(f.withColumnRenamed("POLICY_ID", "__p").withColumnRenamed("CLAIMANT_ID", "__c"))
+    j = valid.join(f, F.col("POLICY_ID").eqNullSafe(F.col("__p")) & F.col("CLAIMANT_ID").eqNullSafe(F.col("__c")),
+                   "left")  # SAS SQL join: missing keys match
     s = F.col("FRAUD_SCORE")
     risk = F.when(s >= 80, "HIGH").when(s >= 50, "MEDIUM").otherwise("LOW")
     return j.select(*valid.columns, "FRAUD_SCORE", "INDICATOR_FLAGS", risk.alias("FRAUD_RISK"))
@@ -61,8 +63,8 @@ def adjudicate(fc: DataFrame) -> DataFrame:
     small = (risk == "LOW") & le(amt, 5000) & typ.isin(*SMALL_CLAIM_TYPES)
     std = (risk == "LOW") & le(amt, si * 0.25) & le(amt, 50000)
     pend_reason = F.concat_ws("; ", F.when(risk == "MEDIUM", "Medium fraud risk"),
-                              F.when(amt > 50000, "Large claim"),
-                              F.when(amt > si * 0.25, "Exceeds 25% threshold"))
+                              F.when(gt(amt, 50000), "Large claim"),
+                              F.when(gt(amt, si * 0.25), "Exceeds 25% threshold"))
     result = F.when(risk == "HIGH", "DENY").when(small | std, "APPR").otherwise("PEND")
     reason = (F.when(risk == "HIGH", "High fraud risk - SIU referral")
               .when(small, "Auto-approved: low risk, small claim")

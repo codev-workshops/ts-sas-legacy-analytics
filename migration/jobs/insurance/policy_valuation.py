@@ -11,7 +11,7 @@ from pyspark.sql import functions as F
 
 from migration.config.sources import read_table, write_table
 from migration.utils.macros import parmv
-from migration.utils.sasdates import intck_month, intnx_month, year_begin
+from migration.utils.sasdates import class_nonmissing, ge, intck_month, intnx_month, le, year_begin
 
 POLICY_COLS = ["POLICY_ID", "CUSTOMER_ID", "POLICY_TYPE", "EFFECTIVE_DATE", "EXPIRATION_DATE", "ANNUAL_PREMIUM",
                "SUM_INSURED", "DEDUCTIBLE", "RISK_CATEGORY", "UNDERWRITING_CLASS", "AGENT_ID", "BRANCH_CODE"]
@@ -20,8 +20,8 @@ OPEN_STATUSES = ["OPEN", "INV", "ADJ", "PEND"]
 
 def inforce(policies: DataFrame, val: date, lob: str) -> DataFrame:
     v = F.lit(val)
-    p = policies.where((F.col("STATUS") == "ACTIVE") & (F.col("EFFECTIVE_DATE") <= v)
-                       & (F.col("EXPIRATION_DATE") >= v))
+    p = policies.where((F.col("STATUS") == "ACTIVE") & le("EFFECTIVE_DATE", v)    # SAS: . <= d true
+                       & ge("EXPIRATION_DATE", v))
     if lob != "ALL":
         p = p.where(F.col("POLICY_TYPE") == lob)
     months = F.least(F.lit(12), intck_month(F.greatest(F.col("EFFECTIVE_DATE"), year_begin(v)),
@@ -29,7 +29,7 @@ def inforce(policies: DataFrame, val: date, lob: str) -> DataFrame:
     return p.select(*POLICY_COLS,
                     intck_month(F.col("EFFECTIVE_DATE"), v).cast("double").alias("POLICY_AGE_MONTHS"),
                     intck_month(v, F.col("EXPIRATION_DATE")).cast("double").alias("MONTHS_TO_EXPIRY"),
-                    F.when(F.col("EXPIRATION_DATE") <= intnx_month(v, 3), "Y").otherwise("N")
+                    F.when(le("EXPIRATION_DATE", intnx_month(v, 3)), "Y").otherwise("N")
                     .alias("RENEWAL_DUE_FLAG"),
                     (F.col("ANNUAL_PREMIUM") / 12 * months).alias("YTD_EARNED_PREMIUM"))
 
@@ -57,7 +57,9 @@ def premium_coll(prem: DataFrame, val: date) -> DataFrame:
 
 def valuation(inf: DataFrame, ce: DataFrame, pc: DataFrame, val: date) -> DataFrame:
     """MERGE ... BY POLICY_ID; IF A  ->  left joins on the in-force set."""
-    m = inf.join(ce, "POLICY_ID", "left").join(pc, "POLICY_ID", "left")
+    ce, pc = ce.withColumnRenamed("POLICY_ID", "__c"), pc.withColumnRenamed("POLICY_ID", "__p")
+    m = (inf.join(ce, F.col("POLICY_ID").eqNullSafe(F.col("__c")), "left")        # MERGE BY: missing matches
+         .join(pc, F.col("POLICY_ID").eqNullSafe(F.col("__p")), "left"))
     ytd = F.col("YTD_EARNED_PREMIUM")
     lr = F.when(ytd > 0, F.coalesce(F.col("TOTAL_INCURRED"), F.lit(0.0)) / ytd)
     m = m.withColumn("LOSS_RATIO", lr).withColumn("COMBINED_RATIO", F.when(ytd > 0, F.col("LOSS_RATIO") + 0.30))
@@ -66,14 +68,14 @@ def valuation(inf: DataFrame, ce: DataFrame, pc: DataFrame, val: date) -> DataFr
          .withColumn("IBNR_ESTIMATE", F.greatest(F.lit(0.0), ytd * 0.15 - F.coalesce(F.col("TOTAL_PAID"), F.lit(0.0))))
          .withColumn("TOTAL_RESERVE", F.coalesce(F.col("OPEN_RESERVES"), F.lit(0.0)) + F.col("IBNR_ESTIMATE"))
          .withColumn("VALUATION_DATE", F.lit(val)))
-    return m.select(*inf.columns, *[c for c in ce.columns if c != "POLICY_ID"],
-                    *[c for c in pc.columns if c != "POLICY_ID"], "LOSS_RATIO", "COMBINED_RATIO",
+    return m.select(*inf.columns, *[c for c in ce.columns if c != "__c"],
+                    *[c for c in pc.columns if c != "__p"], "LOSS_RATIO", "COMBINED_RATIO",
                     "PREMIUM_ADEQUATE", "IBNR_ESTIMATE", "TOTAL_RESERVE", "VALUATION_DATE").orderBy("POLICY_ID")
 
 
 def loss_ratio_summary(pv: DataFrame) -> DataFrame:
     """PROC MEANS NWAY class POLICY_TYPE; n= names the first VAR (YTD_EARNED_PREMIUM)."""
-    s = pv.groupBy("POLICY_TYPE").agg(
+    s = class_nonmissing(pv, "POLICY_TYPE").groupBy("POLICY_TYPE").agg(
         F.count("YTD_EARNED_PREMIUM").cast("double").alias("N_POLICIES"),
         F.sum("YTD_EARNED_PREMIUM").alias("TOTAL_EARNED"), F.sum("TOTAL_INCURRED").alias("TOTAL_INCURRED"),
         F.sum("TOTAL_PAID").alias("TOTAL_PAID"), F.sum("TOTAL_RESERVE").alias("TOTAL_RESERVES"),
