@@ -185,6 +185,9 @@ def kill(spark: SparkSession, settings, lib: str = "WORK", save: Iterable[str] |
 _NUM_CONST = r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$"
 
 
+_SAS_EPOCH_OFFSET = 315_619_200  # seconds from 01JAN1960 to 01JAN1970
+
+
 def _sas_name(raw: Column, prefix: str | None) -> Column:
     # PROC TRANSPOSE ID names under VALIDVARNAME=V7: in a numeric constant
     # "+" -> P, "-" -> N, "." -> D; other invalid characters become "_"; a name
@@ -216,7 +219,10 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
     - copy: output row n of each BY group gets the copy columns of input row n.
     - name=None drops _NAME_; col= (%transpose COL=) renames COL1..n (or
       PREFIX1..n) in order to the listed names; extra columns keep their names,
-      extra names log a warning; col= with id= raises ParmError, as the macro does.
+      extra names log a warning; a name that would duplicate another column is
+      skipped with a warning (SAS: "already exists"); col= with id= raises ParmError.
+    - Date/Timestamp VAR columns are SAS numbers (days / seconds since
+      01JAN1960), or DATE9./DATETIME18. text in a mixed list; other types raise.
     """
     from migration.utils.formats import best
 
@@ -228,20 +234,33 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
         var = var.split()
     excluded = {c.upper() for c in by + ([id] if id else []) + list(copy or [])}
     if not var:
-        var = [f.name for f in df.schema if isinstance(f.dataType, T.NumericType)
+        var = [f.name for f in df.schema if isinstance(f.dataType, (T.NumericType, T.DateType, T.TimestampType))
                and f.name.upper() not in excluded]
     if not var:
         raise ParmError("No numeric variables to transpose")
     types = {f.name.upper(): f.dataType for f in df.schema}
+    ok_types = (T.StringType, T.NumericType, T.DateType, T.TimestampType)
+    bad = [v for v in var if not isinstance(types[v.upper()], ok_types)]
+    if bad:
+        raise ParmError(f"Unsupported VAR type {types[bad[0].upper()].simpleString()} for {bad[0]}")
     char_out = any(isinstance(types[v.upper()], T.StringType) for v in var)
 
     def value(v: str) -> Column:
-        c = F.col(v)
-        if not char_out:
-            return c.cast("double")
-        if isinstance(types[v.upper()], T.StringType):
+        c, t = F.col(v), types[v.upper()]
+        if isinstance(t, T.StringType):
             return c
-        return best(c)  # SAS transposes the formatted value: missing -> "."
+        if char_out:  # SAS transposes the formatted value: missing -> "."
+            if isinstance(t, T.DateType):
+                return F.coalesce(F.upper(F.date_format(c, "ddMMMyyyy")), F.lit("."))
+            if isinstance(t, T.TimestampType):
+                return F.coalesce(F.upper(F.date_format(c, "ddMMMyyyy:HH:mm:ss")), F.lit("."))
+            return best(c)
+        # SAS dates/datetimes are numbers: days / seconds since 01JAN1960
+        if isinstance(t, T.DateType):
+            return F.datediff(c, F.lit("1960-01-01").cast("date")).cast("double")
+        if isinstance(t, T.TimestampType):
+            return (F.unix_timestamp(c) + F.lit(_SAS_EPOCH_OFFSET)).cast("double")
+        return c.cast("double")
 
     seq = "__seq"
     d = df.withColumn("__ord", F.monotonically_increasing_id())
@@ -305,8 +324,15 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
     out = out.orderBy(*by, "__vi") if sort else out.orderBy("__vi")
     out = out.drop("__vi")
     out = out.drop("__name") if name is None else out.withColumnRenamed("__name", name)
-    for k, new in zip(keys, cols):
-        out = out.withColumnRenamed(k, new)
+    renames = dict(zip(keys, cols))
+    while True:  # one simultaneous rename (a swap works); a clash with another column is skipped
+        final = [renames.get(c, c).upper() for c in out.columns]
+        clash = [k for k, n in renames.items() if final.count(n.upper()) > 1]
+        if not clash:
+            break
+        log.warning("transpose: COL= cannot rename %s to %s: variable already exists", clash[-1], renames[clash[-1]])
+        del renames[clash[-1]]
+    out = out.select(*[F.col(f"`{c}`").alias(renames.get(c, c)) for c in out.columns])
     if len(cols) > len(keys):
         log.warning("transpose: COL= lists %d names but there are only %d columns", len(cols), len(keys))
     return out

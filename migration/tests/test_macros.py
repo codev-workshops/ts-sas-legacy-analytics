@@ -304,3 +304,33 @@ def test_transpose_col_renames_like_macro(spark, caplog):
 def test_transpose_mixed_missing_numeric_is_dot(spark):
     df = spark.createDataFrame([("A", None, "c")], "g string, x double, c string")
     assert [tuple(r) for r in M.transpose(df, by="g", var="x c").collect()] == [("A", "x", "."), ("A", "c", "c")]
+
+
+def test_transpose_col_collisions_are_skipped(spark, caplog):
+    df = spark.createDataFrame([("A", 1.0, 2.0), ("A", 3.0, 4.0), ("A", 5.0, 6.0), ("B", 7.0, 8.0)],
+                               "g string, x double, y double")
+    swap = M.transpose(df, by="g", var="x y", col="COL2 COL1")
+    assert swap.columns == ["g", "_NAME_", "COL2", "COL1", "COL3"]
+    assert [tuple(r) for r in swap.where("g = 'A'").collect()][0] == ("A", "x", 1.0, 3.0, 5.0)
+    with caplog.at_level("WARNING"):
+        for c, cols in [("COL2", ["g", "_NAME_", "COL1", "COL2", "COL3"]),
+                        ("g", ["g", "_NAME_", "COL1", "COL2", "COL3"]),
+                        ("_name_", ["g", "_NAME_", "COL1", "COL2", "COL3"]),
+                        ("a a", ["g", "_NAME_", "a", "COL2", "COL3"])]:
+            out = M.transpose(df, by="g", var="x y", col=c)
+            assert out.columns == cols, c
+            assert len({n.upper() for n in out.columns}) == len(out.columns)
+    assert "already exists" in caplog.text
+
+
+def test_transpose_date_and_timestamp_vars(spark):
+    import datetime as dt
+    df = spark.createDataFrame([("A", dt.date(2024, 1, 31), dt.datetime(2024, 1, 31, 10, 20, 30), 5.0, "c")],
+                               "g string, d date, t timestamp, x double, c string")
+    out = {r["_NAME_"]: r["COL1"] for r in M.transpose(df, by="g", var="d t x").collect()}
+    assert out == {"d": 23406.0, "t": 2022315630.0, "x": 5.0}  # OpenSAS values
+    assert {r["_NAME_"] for r in M.transpose(df, by="g").collect()} == {"d", "t", "x"}
+    mixed = {r["_NAME_"]: r["COL1"] for r in M.transpose(df, by="g", var="d t c").collect()}
+    assert mixed == {"d": "31JAN2024", "t": "31JAN2024:10:20:30", "c": "c"}
+    with pytest.raises(ParmError, match="Unsupported VAR type"):
+        M.transpose(spark.createDataFrame([("A", True)], "g string, b boolean"), by="g", var="b")
