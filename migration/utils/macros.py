@@ -202,6 +202,9 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
       as PROC TRANSPOSE errors.
     - a VAR list that mixes character and numeric gives character columns,
       with numerics written BEST. (SAS converts them the same way).
+    - ID names are case-insensitive (the first spelling is kept); date and
+      timestamp IDs use DATE9./DATETIME18. names (_31JAN2024).
+    - copy: output row n of each BY group gets the copy columns of input row n.
     - name=None drops _NAME_; col renames COL1 when there is a single column.
     """
     from migration.utils.formats import best
@@ -233,19 +236,33 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
         if isinstance(types[id.upper()], T.StringType):
             d = d.where(idc.isNotNull() & (F.trim(idc) != ""))
             raw = F.trim(idc)
-        else:
+        elif isinstance(types[id.upper()], T.DateType):
+            d = d.where(idc.isNotNull())
+            raw = F.upper(F.date_format(idc, "ddMMMyyyy"))  # DATE9.
+        elif isinstance(types[id.upper()], T.TimestampType):
+            d = d.where(idc.isNotNull())
+            raw = F.upper(F.date_format(idc, "ddMMMyyyy:HH:mm:ss"))  # DATETIME18.
+        elif isinstance(types[id.upper()], T.NumericType):
             d = d.where(idc.isNotNull())
             raw = best(idc)
-        d = d.withColumn("__key", _sas_name(F.concat(F.lit(prefix or ""), raw), bool(prefix)))
-        dup = d.groupBy(*by, "__key").count().where("count > 1").limit(1).collect()
+        else:
+            raise ParmError(f"Unsupported ID variable type {types[id.upper()].simpleString()} for {id}")
+        d = d.withColumn("__name0", _sas_name(F.concat(F.lit(prefix or ""), raw), bool(prefix)))
+        d = d.withColumn("__key", F.upper("__name0"))  # SAS variable names are case-insensitive
+        dup = d.groupBy(*by, "__key").agg(F.count(F.lit(1)).alias("n"), F.first("__name0").alias("v")) \
+            .where("n > 1").limit(1).collect()
         if dup:
-            raise ParmError(f'The ID value "{dup[0]["__key"]}" occurs twice in the same BY group')
-        keys = [r[0] for r in d.groupBy("__key").agg(F.min("__ord").alias("o")).orderBy("o").collect()]
+            raise ParmError(f'The ID value "{dup[0]["v"]}" occurs twice in the same BY group')
+        first = d.groupBy("__key").agg(F.min_by("__name0", "__ord").alias("nm"), F.min("__ord").alias("o"))
+        named = [(r["__key"], r["nm"]) for r in first.orderBy("o").collect()]
+        keys = [k for k, _ in named]
+        display = dict(named)
     else:
         w = Window.partitionBy(*by).orderBy("__ord") if by else Window.orderBy("__ord")
         d = d.withColumn(seq, F.row_number().over(w))
         d = d.withColumn("__key", F.concat(F.lit(prefix or "COL"), F.col(seq).cast("string")))
         keys = [f"{prefix or 'COL'}{i}" for i in range(1, (d.agg(F.max(seq)).first()[0] or 0) + 1)]
+        display = {k: k for k in keys}
 
     stacked = None
     for i, v in enumerate(var):
@@ -253,6 +270,15 @@ def transpose(df: DataFrame, by: Sequence[str] | str | None = None, var: Sequenc
                         value(v).alias("__val"))
         stacked = part if stacked is None else stacked.unionByName(part)
     out = stacked.groupBy(*by, "__vi", "__name").pivot("__key", keys).agg(F.first("__val"))
+    for k in keys:
+        out = out.withColumnRenamed(k, display[k])
+    keys = [display[k] for k in keys]
+    if copy:
+        # COPY: output row n of a BY group takes the values of input row n (missing past the end)
+        cw = Window.partitionBy(*by).orderBy("__ord") if by else Window.orderBy("__ord")
+        cp = df.withColumn("__ord", F.monotonically_increasing_id()) \
+            .select(*by, *copy, (F.row_number().over(cw) - 1).alias("__vi"))
+        out = out.join(cp, [*by, "__vi"], "left") if by else out.join(cp, ["__vi"], "left")
     out = out.orderBy(*by, "__vi") if sort else out.orderBy("__vi")
     out = out.drop("__vi")
     out = out.drop("__name") if name is None else out.withColumnRenamed("__name", name)
@@ -340,7 +366,9 @@ def is_num(char: str | Column) -> Column:
     numeric syntax first. int() is computed with fmod so |x| >= 2**63 works."""
     c = F.col(char) if isinstance(char, str) else char
     c32 = F.substring(c, 1, 32)
-    num = F.when(c32.rlike(_SAS_NUMERIC), F.trim(c32).cast("double"))
+    parsed = F.trim(c32).cast("double")
+    # values past the double range are missing in SAS, not infinity
+    num = F.when(c32.rlike(_SAS_NUMERIC) & (F.abs(parsed) < F.lit(float("inf"))), parsed)
     special = F.trim(c).rlike(r"^(\.|\.[A-Za-z_])?$") | c.isNull()
     b = lambda e: F.coalesce(e, F.lit(False)).cast("int")  # noqa: E731
     ok = num.isNotNull()

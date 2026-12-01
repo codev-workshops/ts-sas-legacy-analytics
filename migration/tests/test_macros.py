@@ -68,6 +68,28 @@ def test_transpose_id_names_match_proc_transpose(spark, golden, name, kwargs):
     assert got == want
 
 
+def test_transpose_copy_case_and_dates(spark):
+    import datetime as dt
+    df = spark.createDataFrame([("g", 1.0, 2.0, "c1"), ("g", 3.0, 4.0, "c2"), ("g", 5.0, 6.0, "c3")],
+                               "g string, x double, y double, c string")
+    out = M.transpose(df, by="g", var="x y", copy=["c"])
+    assert out.columns == ["g", "_NAME_", "COL1", "COL2", "COL3", "c"]
+    assert [r["c"] for r in out.collect()] == ["c1", "c2"]
+    cs = spark.createDataFrame([("A", "q1", 1.0), ("B", "Q1", 2.0)], "k string, tag string, n double")
+    assert M.transpose(cs, by="k", var="n", id="tag").columns == ["k", "_NAME_", "q1"]
+    with pytest.raises(ParmError, match="occurs twice"):
+        M.transpose(spark.createDataFrame([("A", "q1", 1.0), ("A", "Q1", 2.0)], "k string, tag string, n double"),
+                    by="k", var="n", id="tag")
+    ds = spark.createDataFrame([("A", dt.date(2024, 1, 31), 1.0), ("A", dt.date(2024, 2, 29), 2.0)],
+                               "k string, d date, n double")
+    assert M.transpose(ds, by="k", var="n", id="d").columns == ["k", "_NAME_", "_31JAN2024", "_29FEB2024"]
+
+
+def test_is_num_overflow_is_missing(spark):
+    r = spark.createDataFrame([("1e400",), ("-1e400",)], "c string").select(M.is_num("c").alias("n")).collect()
+    assert all(tuple(x["n"]) == (0, 0, 0, 0, 0, 0) for x in r)
+
+
 def test_transpose_id_errors_and_missing(spark):
     df = spark.createDataFrame([("A", "Q1", 1.0), ("A", "Q1", 2.0)], "k string, tag string, n double")
     with pytest.raises(ParmError, match='ID value "Q1" occurs twice'):
