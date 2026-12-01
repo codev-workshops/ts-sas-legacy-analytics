@@ -79,3 +79,23 @@ Legend:
 - **`get_dups`.** Missing keys group together (PROC MEANS MISSING and SQL GROUP BY both do this). Key names are matched case-insensitively. `proc="SQL"` returns `count` first and then every column; `proc="MEANS"` returns the keys, `count`, and the sum of each numeric non-key column.
 - **`hash_lookup` and blanks.** A SAS character missing is a blank, so in SAS `''` and missing are the same key. In Spark they differ, so a job that relies on blank keys matching null keys must normalise them first (`nullif(trim(k), '')`).
 - **`hash_lookup`.** "First row wins" uses the lookup DataFrame's current order. Jobs that depend on it sort the lookup first.
+
+## Phase 3 — core pipelines
+
+| SAS construct | Where | PySpark redesign | Why |
+|---|---|---|---|
+| `RETAIN` + `BY` + `first.ACCOUNT_ID` running balance | `daily_transaction_processing` | `PRE_TXN_BALANCE` at the group's first row + `sum(delta)` over `Window.partitionBy(ACCOUNT_ID).orderBy(ACCOUNT_ID, TRANSACTION_DATE, TRANSACTION_ID)`; a missing PRE/delta makes the rest of the group missing (SAS `+` propagates missing) | No sequential PDV in Spark; the window reproduces the BY order exactly |
+| Lazy reads around `PROC APPEND` | `daily_transaction_processing`, `credit_risk_scoring`, `claims_processing` | `localCheckpoint(eager=True)` before appending | SAS steps run in sequence; a lazy Spark plan would re-read the appended Delta table (TXN_STATS must see pre-append history) |
+| `PROC APPEND BASE= DATA= FORCE` | all appends | `utils.delta_io.proc_append`: create if absent, else conform to base columns (drop extras, null-fill) and Delta append; `merge_into` for idempotent reruns | Delta's transaction log replaces `%lock` |
+| `declare hash` + `find()` | `claims_processing` | `utils.macros.hash_lookup` (broadcast join, first key wins) | Same semantics as the hash load |
+| `SET ... KEY=acct / UNIQUE` inside `DO WHILE` | `Parent-Child-Index` | Iterative broadcast self-join until every row reaches its root; cycle → `HierarchyError` | No keyed row-at-a-time reads in Spark |
+| `Lev1-Lev&max_hier` arrays, `lev{i}=lev{i-1}` | `Parent-Child-Index` | Column-list comprehension sized by data max depth + coalesce chain | Dynamic width preserved without macro code generation |
+| `PROC SUMMARY CLASS / TYPES`, `PROC MEANS NWAY` | all | `utils.summary.proc_summary` (one `groupBy().agg()` per type, `_TYPE_`/`_FREQ_`, SAS row order) | |
+| SAS missing comparisons (`. < x`, `. <= x` true) | `monthly_regulatory_reporting` (MTG `LTV <= 0.80`), `claims_processing`, `daily_transaction_processing` (OVERDRAFT) | explicit `isNull()` / `utils.sasdates.le/lt` | Spark null comparisons are null (false) |
+| `%export_xlsx` in monthly reporting | `monthly_regulatory_reporting` | deferred to Phase 4 (`jobs/reports`) | Exports are Phase 4 scope |
+| `%goto ABORT` on missing feed | daily txn, claims | `FeedMissing` exception (workflow task failure, Phase 5) | |
+
+### Golden exceptions
+
+- **GX-001** `REPORTS.LLP_COVERAGE.NPL_COVERAGE_PCT`: OpenSAS returns 0 when `calculated NPL_BALANCE` (a group summary) is used inside a CASE in a grouped query; `docker/sas/probe_calculated_aggregate.sas` reproduces it. SAS 9.4 resolves CALCULATED to the summary value, so the port computes `TOTAL_ALLOWANCE / NPL_BALANCE * 100` (CC 211.32, MTG 72.15 instead of 0). The harness checks that column against that formula applied to golden's own columns.
+- **Insurance and Parent-Child-Index** have no SAS golden (OpenSAS cannot run them faithfully, see Phase 0). Expected outputs come from `migration/tests/reference/build_reference.py`, an independent plain-Python reimplementation, written to `/data/sas/golden/reference/` and labelled NOT SAS-generated.

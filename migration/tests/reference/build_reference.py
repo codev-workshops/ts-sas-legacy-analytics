@@ -1,0 +1,296 @@
+"""Independent expected outputs for the programs OpenSAS cannot run faithfully
+(insurance, Parent-Child-Index). NOT SAS-generated: plain-Python, row-at-a-time
+re-implementations of the SAS DATA step / PROC SQL semantics, written without
+Spark so they share no code with migration/jobs. Output: /data/sas/golden/reference/.
+
+    python -m migration.tests.reference.build_reference
+"""
+from __future__ import annotations
+
+import csv
+import json
+from collections import defaultdict
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+CSV = REPO / "Data" / "csv"
+OUT = Path("/data/sas/golden/reference")
+RUN = date(2024, 1, 31)
+EPOCH = date(1960, 1, 1)
+NUM = {"CLAIMED_AMOUNT", "ANNUAL_PREMIUM", "SUM_INSURED", "DEDUCTIBLE", "FRAUD_SCORE", "INCURRED_AMOUNT",
+       "PAID_AMOUNT", "RESERVED_AMOUNT", "PREMIUM_AMOUNT"}
+DATES = {"LOSS_DATE", "REPORT_DATE", "EFFECTIVE_DATE", "EXPIRATION_DATE", "PAYMENT_DATE", "SCORE_DATE"}
+
+
+def load(rel):
+    rows = []
+    with open(CSV / rel, newline="") as f:
+        for r in csv.DictReader(f):
+            for k, v in r.items():
+                v = v.strip()
+                if k in DATES:
+                    r[k] = datetime.strptime(v, "%d%b%Y").date() if v else None
+                elif k in NUM:
+                    r[k] = float(v) if v not in ("", ".") else None
+                else:
+                    r[k] = v
+            rows.append(r)
+    return rows
+
+
+def write(name, cols, rows):
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(OUT / f"{name}.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            out = []
+            for c in cols:
+                v = r.get(c)
+                out.append("" if v is None else (v - EPOCH).days if isinstance(v, date) else
+                           repr(v) if isinstance(v, float) else v)
+            w.writerow(out)
+    return len(rows)
+
+
+# SAS missing-value comparisons: missing is smaller than every number
+def lt(a, b): return (a is None and b is not None) or (a is not None and b is not None and a < b)
+def le(a, b): return a is None or (b is not None and a <= b)
+def gt(a, b): return a is not None and (b is None or a > b)
+def ge(a, b): return gt(a, b) or (a == b) or (a is None and b is None)
+def smax(*xs): xs = [x for x in xs if x is not None]; return max(xs) if xs else None
+def smin(*xs): xs = [x for x in xs if x is not None]; return min(xs) if xs else None
+def ssum(xs): xs = [x for x in xs if x is not None]; return float(sum(xs)) if xs else None
+def mul(a, b): return None if a is None or b is None else a * b
+def catx(sep, *xs): return sep.join(x.strip() for x in xs if x and x.strip())
+def intck_month(s, e): return (e.year - s.year) * 12 + e.month - s.month
+def month_begin(d, n):
+    m = d.year * 12 + d.month - 1 + n
+    return date(m // 12, m % 12 + 1, 1)
+
+
+def claims():
+    feed = load("raw_ins/CLAIMS_FEED_20240131.csv")
+    h_pol = {}
+    for p in load("raw_ins/POLICIES.csv"):
+        if p["STATUS"] == "ACTIVE":
+            h_pol.setdefault(p["POLICY_ID"], p)           # hash load: first key wins
+    fraud = defaultdict(list)
+    for f in load("teradata_dw/FRAUD_INDICATORS.csv"):
+        fraud[(f["POLICY_ID"], f["CLAIMANT_ID"])].append(f)
+    feed_cols = list(feed[0])
+    pol = ["POLICY_TYPE", "SUM_INSURED", "DEDUCTIBLE", "EFFECTIVE_DATE", "EXPIRATION_DATE"]
+    valid = []
+    for c in feed:
+        p = h_pol.get(c["POLICY_ID"])
+        if p is None:
+            continue
+        r = {**c, **{k: p[k] for k in pol}}
+        if lt(r["LOSS_DATE"], r["EFFECTIVE_DATE"]) or gt(r["LOSS_DATE"], r["EXPIRATION_DATE"]):
+            continue
+        if gt(r["CLAIMED_AMOUNT"], r["SUM_INSURED"]):
+            continue
+        valid.append(r)
+    fc = []
+    for r in valid:
+        for f in fraud.get((r["POLICY_ID"], r["CLAIMANT_ID"])) or [None]:
+            s = f["FRAUD_SCORE"] if f else None
+            fc.append({**r, "FRAUD_SCORE": s, "INDICATOR_FLAGS": f["INDICATOR_FLAGS"] if f else "",
+                       "FRAUD_RISK": "HIGH" if ge(s, 80) and s is not None else
+                       "MEDIUM" if s is not None and s >= 50 else "LOW"})
+    alerts = []
+    for r in fc:
+        if r["FRAUD_RISK"] == "HIGH":
+            score = str(Decimal(str(r["FRAUD_SCORE"])).quantize(Decimal(1), ROUND_HALF_UP))
+            alerts.append({**r, "ALERT_REASON": catx("; ", catx(" ", "Fraud score:", score), r["INDICATOR_FLAGS"]),
+                           "ALERT_DATE": RUN})
+    auto, review = [], []
+    for r in fc:
+        amt, si, risk = r["CLAIMED_AMOUNT"], r["SUM_INSURED"], r["FRAUD_RISK"]
+        net = smax(0.0, None if amt is None or r["DEDUCTIBLE"] is None else amt - r["DEDUCTIBLE"])
+        if risk == "HIGH":
+            review.append({**r, "ADJUDICATION_RESULT": "DENY",
+                           "ADJUDICATION_REASON": "High fraud risk - SIU referral", "APPROVED_AMOUNT": 0.0})
+        elif risk == "LOW" and le(amt, 5000) and r["POLICY_TYPE"] in ("AUTO", "HOME", "RENT"):
+            auto.append({**r, "ADJUDICATION_RESULT": "APPR",
+                         "ADJUDICATION_REASON": "Auto-approved: low risk, small claim", "APPROVED_AMOUNT": net})
+        elif risk == "LOW" and le(amt, mul(si, 0.25)) and le(amt, 50000):
+            auto.append({**r, "ADJUDICATION_RESULT": "APPR",
+                         "ADJUDICATION_REASON": "Auto-approved: within 25% of sum insured", "APPROVED_AMOUNT": net})
+        else:
+            reason = catx("; ", "Medium fraud risk" if risk == "MEDIUM" else "",
+                          "Large claim" if gt(amt, 50000) else "",
+                          "Exceeds 25% threshold" if gt(amt, mul(si, 0.25)) else "")
+            review.append({**r, "ADJUDICATION_RESULT": "PEND", "ADJUDICATION_REASON": reason,
+                           "APPROVED_AMOUNT": None})
+    fc_cols = feed_cols + pol + ["FRAUD_SCORE", "INDICATOR_FLAGS", "FRAUD_RISK"]
+    adj = fc_cols + ["ADJUDICATION_RESULT", "ADJUDICATION_REASON", "APPROVED_AMOUNT"]
+    reg = [{**r, "PROCESSING_DATE": RUN, "CLAIM_STATUS": r["ADJUDICATION_RESULT"]} for r in auto + review]
+    return {
+        "stg_ins__claims_register": write("stg_ins__claims_register", adj + ["PROCESSING_DATE", "CLAIM_STATUS"], reg),
+        "stg_ins__claims_review_queue": write("stg_ins__claims_review_queue", adj, review),
+        "stg_ins__fraud_alerts": write("stg_ins__fraud_alerts", fc_cols + ["ALERT_REASON", "ALERT_DATE"], alerts),
+    }
+
+
+def valuation():
+    val, jan1 = RUN, date(RUN.year, 1, 1)
+    pcols = ["POLICY_ID", "CUSTOMER_ID", "POLICY_TYPE", "EFFECTIVE_DATE", "EXPIRATION_DATE", "ANNUAL_PREMIUM",
+             "SUM_INSURED", "DEDUCTIBLE", "RISK_CATEGORY", "UNDERWRITING_CLASS", "AGENT_ID", "BRANCH_CODE"]
+    inf = []
+    for p in load("raw_ins/POLICIES.csv"):
+        if p["STATUS"] == "ACTIVE" and le(p["EFFECTIVE_DATE"], val) and ge(p["EXPIRATION_DATE"], val):
+            r = {k: p[k] for k in pcols}
+            r["POLICY_AGE_MONTHS"] = float(intck_month(p["EFFECTIVE_DATE"], val))
+            r["MONTHS_TO_EXPIRY"] = float(intck_month(val, p["EXPIRATION_DATE"]))
+            r["RENEWAL_DUE_FLAG"] = "Y" if p["EXPIRATION_DATE"] <= month_begin(val, 3) else "N"
+            m = smin(12, intck_month(smax(p["EFFECTIVE_DATE"], jan1), smin(val, p["EXPIRATION_DATE"])))
+            r["YTD_EARNED_PREMIUM"] = None if p["ANNUAL_PREMIUM"] is None else p["ANNUAL_PREMIUM"] / 12 * m
+            inf.append(r)
+    inf.sort(key=lambda r: r["POLICY_ID"])
+    lo = month_begin(val, -12)
+    cg = defaultdict(list)
+    for c in load("raw_ins/CLAIMS.csv"):
+        if c["LOSS_DATE"] is not None and lo <= c["LOSS_DATE"] <= val:
+            cg[c["POLICY_ID"]].append(c)
+    ce = {}
+    for pid, cs in cg.items():
+        ce[pid] = {"NUM_CLAIMS": float(len({c["CLAIM_ID"] for c in cs if c["CLAIM_ID"]})),
+                   "TOTAL_INCURRED": ssum(c["INCURRED_AMOUNT"] for c in cs),
+                   "TOTAL_PAID": ssum(c["PAID_AMOUNT"] for c in cs),
+                   "TOTAL_RESERVED": ssum(c["RESERVED_AMOUNT"] for c in cs),
+                   "LAST_CLAIM_DATE": max(c["LOSS_DATE"] for c in cs),
+                   "OPEN_RESERVES": ssum(c["RESERVED_AMOUNT"] if c["CLAIM_STATUS"] in ("OPEN", "INV", "ADJ", "PEND")
+                                         else 0.0 for c in cs),
+                   "DENIED_CLAIMS": float(sum(c["CLAIM_STATUS"] == "DENY" for c in cs))}
+    pg = defaultdict(list)
+    for p in load("raw_ins/PREMIUMS.csv"):
+        if p["PAYMENT_DATE"] is not None and jan1 <= p["PAYMENT_DATE"] <= val:
+            pg[p["POLICY_ID"]].append(p)
+    pc = {pid: {"COLLECTED_PREMIUM": ssum(p["PREMIUM_AMOUNT"] for p in ps),
+                "RETURNED_PREMIUM": ssum(p["PREMIUM_AMOUNT"] if p["PAYMENT_STATUS"] == "RETURNED" else 0.0 for p in ps),
+                "LAST_PAYMENT_DATE": max(p["PAYMENT_DATE"] for p in ps),
+                "LATE_PAYMENTS": float(sum(p["PAYMENT_STATUS"] == "LATE" for p in ps))} for pid, ps in pg.items()}
+    out = []
+    for r in inf:
+        r = {**r, **ce.get(r["POLICY_ID"], {}), **pc.get(r["POLICY_ID"], {})}
+        ytd = r["YTD_EARNED_PREMIUM"]
+        pos = ytd is not None and ytd > 0
+        r["LOSS_RATIO"] = (r.get("TOTAL_INCURRED") or 0.0) / ytd if pos else None
+        r["COMBINED_RATIO"] = r["LOSS_RATIO"] + 0.30 if pos else None
+        r["PREMIUM_ADEQUATE"] = "N" if r["COMBINED_RATIO"] is None or r["COMBINED_RATIO"] > 1.0 else "Y"
+        r["IBNR_ESTIMATE"] = smax(0.0, None if ytd is None else ytd * 0.15 - (r.get("TOTAL_PAID") or 0.0))
+        r["TOTAL_RESERVE"] = (r.get("OPEN_RESERVES") or 0.0) + r["IBNR_ESTIMATE"]
+        r["VALUATION_DATE"] = val
+        out.append(r)
+    cols = (pcols + ["POLICY_AGE_MONTHS", "MONTHS_TO_EXPIRY", "RENEWAL_DUE_FLAG", "YTD_EARNED_PREMIUM",
+                     "NUM_CLAIMS", "TOTAL_INCURRED", "TOTAL_PAID", "TOTAL_RESERVED", "LAST_CLAIM_DATE",
+                     "OPEN_RESERVES", "DENIED_CLAIMS", "COLLECTED_PREMIUM", "RETURNED_PREMIUM",
+                     "LAST_PAYMENT_DATE", "LATE_PAYMENTS", "LOSS_RATIO", "COMBINED_RATIO", "PREMIUM_ADEQUATE",
+                     "IBNR_ESTIMATE", "TOTAL_RESERVE", "VALUATION_DATE"])
+    lob = defaultdict(list)
+    for r in out:
+        lob[r["POLICY_TYPE"]].append(r)
+    summ = []
+    for t in sorted(lob):
+        rs = lob[t]
+        s = {"POLICY_TYPE": t, "N_POLICIES": float(sum(r["YTD_EARNED_PREMIUM"] is not None for r in rs)),
+             "TOTAL_EARNED": ssum(r["YTD_EARNED_PREMIUM"] for r in rs),
+             "TOTAL_INCURRED": ssum(r.get("TOTAL_INCURRED") for r in rs),
+             "TOTAL_PAID": ssum(r.get("TOTAL_PAID") for r in rs),
+             "TOTAL_RESERVES": ssum(r["TOTAL_RESERVE"] for r in rs),
+             "TOTAL_IBNR": ssum(r["IBNR_ESTIMATE"] for r in rs)}
+        if s["TOTAL_EARNED"] is not None and s["TOTAL_EARNED"] > 0:
+            s["AGG_LOSS_RATIO"] = (s["TOTAL_INCURRED"] or 0) / s["TOTAL_EARNED"]   # missing/x -> missing in SAS
+            s["AGG_LOSS_RATIO"] = None if s["TOTAL_INCURRED"] is None else s["AGG_LOSS_RATIO"]
+            s["AGG_COMBINED_RATIO"] = None if s["AGG_LOSS_RATIO"] is None else s["AGG_LOSS_RATIO"] + 0.30
+        summ.append(s)
+    return {"stg_ins__policy_valuation": write("stg_ins__policy_valuation", cols, out),
+            "reports__loss_ratio_summary": write("reports__loss_ratio_summary",
+                                                 ["POLICY_TYPE", "N_POLICIES", "TOTAL_EARNED", "TOTAL_INCURRED",
+                                                  "TOTAL_PAID", "TOTAL_RESERVES", "TOTAL_IBNR", "AGG_LOSS_RATIO",
+                                                  "AGG_COMBINED_RATIO"], summ)}
+
+
+def summary(rows, classes, var, types):
+    k = len(classes)
+    out = []
+    for t in types:
+        mask = sum(1 << (k - 1 - classes.index(c)) for c in t)
+        g = defaultdict(list)
+        for r in rows:
+            g[tuple(r[c] for c in t)].append(r)
+        for key in sorted(g):
+            rs = g[key]
+            o = {c: None for c in classes}
+            o.update(dict(zip(t, key)))
+            o.update({"_TYPE_": float(mask), "_FREQ_": float(len(rs)), var: ssum(r[var] for r in rs)})
+            out.append(o)
+    return sorted(out, key=lambda o: o["_TYPE_"])
+
+
+def pci():
+    from migration.jobs.hierarchy.parent_child_index import ACCT_NAMES, SOURCE_V1, SOURCE_V2  # literal datalines only
+    res = {}
+    for ver, src in (("v1", SOURCE_V1), ("v2", SOURCE_V2)):
+        parent = {a: p for a, p, _ in src}
+        o1, o2 = [], []
+        for a, p, amt in src:
+            path, cur = [a], p
+            while cur:                                   # DO WHILE (not missing(parent)); SET KEY=acct
+                path.insert(0, cur)
+                cur = parent[cur]
+            o1.append({"acct": a, "parent": p, "amount": float(amt), "toplevel": path[0]})
+            o2.append({"acct": a, "parent": p, "amount": float(amt), "hier": "|".join(path)})
+        n = max(len(r["hier"].split("|")) for r in o2)
+        levs = [f"Lev{i}" for i in range(1, n + 1)]
+        dim = []
+        for r in o2:
+            parts, d = r["hier"].split("|"), {"acct": r["acct"]}
+            for i, lv in enumerate(levs):
+                d[lv] = parts[i] if i < len(parts) else d[levs[i - 1]]
+            dim.append(d)
+        res[f"pci__option1_{ver}"] = write(f"pci__option1_{ver}", ["acct", "parent", "amount", "toplevel"], o1)
+        res[f"pci__option2_{ver}"] = write(f"pci__option2_{ver}", ["acct", "parent", "amount", "hier"], o2)
+        res[f"pci__dim_acct_{ver}"] = write(f"pci__dim_acct_{ver}", levs + ["acct"], dim)
+        res[f"pci__sum1_{ver}"] = write(f"pci__sum1_{ver}", ["toplevel", "_TYPE_", "_FREQ_", "amount"],
+                                        summary(o1, ["toplevel"], "amount", [["toplevel"]]))
+        amt = {r["acct"]: r["amount"] for r in o2}
+        joined = [{**d, "amount": amt[d["acct"]]} for d in dim]
+        res[f"pci__sum2_{ver}"] = write(f"pci__sum2_{ver}", levs + ["_TYPE_", "_FREQ_", "amount"],
+                                        summary(joined, levs, "amount", [[c] for c in levs] + [[]]))
+    nid = {a: float(i + 1) for i, (a, _) in enumerate(ACCT_NAMES)}
+    nm = {float(i + 1): name for i, (_, name) in enumerate(ACCT_NAMES)}
+    res["pci__dim_acct_names"] = write("pci__dim_acct_names", ["Name_Id", "Acct", "Acct_Name"],
+                                       [{"Name_Id": nid[a], "Acct": a, "Acct_Name": n_} for a, n_ in ACCT_NAMES])
+    levs, names = [f"Lev{i}" for i in range(1, n + 1)], [f"Name{i}" for i in range(1, n + 1)]
+    dim2, vdim, fact = [], [], []
+    for i, r in enumerate(o2, 1):
+        parts, d = r["hier"].split("|"), {"Lev_Id": float(i), "Acct": r["acct"]}
+        for j, lv in enumerate(levs):
+            d[lv] = nid[parts[j]] if j < len(parts) else d[levs[j - 1]]
+        dim2.append(d)
+        vdim.append({"Lev_Id": d["Lev_Id"], **{nmc: nm[d[lv]] for nmc, lv in zip(names, levs)}})
+        fact.append({"Lev_Id": d["Lev_Id"], "amount": r["amount"]})
+    res["pci__dim_acct2"] = write("pci__dim_acct2", ["Lev_Id"] + levs + ["Acct"], dim2)
+    res["pci__v_dim_acct"] = write("pci__v_dim_acct", ["Lev_Id"] + names, vdim)
+    res["pci__fact_stores"] = write("pci__fact_stores", ["Lev_Id", "amount"], fact)
+    by_id = {v["Lev_Id"]: v for v in vdim}
+    vf = [{**{c: by_id[f["Lev_Id"]][c] for c in names}, "amount": f["amount"]} for f in fact]
+    res["pci__sum3"] = write("pci__sum3", names + ["_TYPE_", "_FREQ_", "amount"],
+                             summary(vf, names, "amount", [[c] for c in names] + [[]]))
+    return res
+
+
+def main():
+    counts = {**claims(), **valuation(), **pci()}
+    (OUT / "manifest.json").write_text(json.dumps(
+        {"generated_by": "migration/tests/reference/build_reference.py (independent Python reference, NOT SAS)",
+         "business_date": RUN.isoformat(), "row_counts": counts}, indent=2))
+    print(json.dumps(counts))
+
+
+if __name__ == "__main__":
+    main()
